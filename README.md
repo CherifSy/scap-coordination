@@ -45,10 +45,13 @@ pip install -e ".[dev]"
 # 1. Watch both live demos ($2 vs $8 Silent Behavioral Drift + Zero-Docstring Auth Bypass)
 scap-demo
 
-# 2. Run all unit & integration tests
+# 2. Open the live visual web dashboard in your browser (127.0.0.1:8765)
+scap-ui --demo
+
+# 3. Run all unit & integration tests
 python -W error::ResourceWarning -m unittest discover -s tests -v
 
-# 3. Preview the 20-task live API benchmark cost before spending $0.01
+# 4. Preview the 20-task live API benchmark cost before spending $0.01
 scap-live-bench --dry-run --max-tasks 5
 ```
 
@@ -63,8 +66,13 @@ scap-hook --no-probes --db .scap/state.db --workspace . bootstrap
 # 2. Generate ready-to-paste Claude Code hooks + MCP server config
 scap-install --workspace . --write
 
-# 3. Watch live team state in a second terminal
-scap-watch --db .scap/state.db --watch
+# 3. Watch live team state in your browser OR terminal
+scap-ui --db .scap/state.db --port 8765
+# or: scap-watch --db .scap/state.db --watch
+
+# 4. Cross-branch Git worktree merge gate (catches 0-text-conflict semantic breaks!)
+scap-worktree --db .scap/state.db register --agent checkout --path ../wt-checkout
+scap-worktree --db .scap/state.db merge-gate --agent checkout --target main
 ```
 
 ### MCP Server Config (Any MCP-Compatible Agent)
