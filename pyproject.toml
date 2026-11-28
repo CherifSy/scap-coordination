@@ -24,6 +24,7 @@ scap-mcp = "coordination_lab.server.mcp_server:main"
 scap-install = "coordination_lab.middleware.install_hooks:main"
 scap-watch = "coordination_lab.monitor:main"
 scap-demo = "coordination_lab.demo:main"
+scap-live-bench = "coordination_lab.bench.live_benchmark:main"
 
 [tool.setuptools.packages.find]
 include = ["coordination_lab*"]
