@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scap-coordination"
+version = "0.2.0"
+description = "Drop-in MCP & hook guardrails catching same-signature Silent Behavioral Drift and agent sycophancy mid-flight across Python, TypeScript, and Terraform."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+keywords = ["ai-agents", "multi-agent", "mcp", "coordination", "behavioral-drift", "coding-agents"]
+dependencies = []
+
+[project.optional-dependencies]
+probes = ["hypothesis>=6.0"]
+live = ["google-genai", "openai", "anthropic"]
+dev = ["pytest>=8.0", "hypothesis>=6.0"]
+
+[project.scripts]
+scap = "coordination_lab.cli:main"
+scap-hook = "coordination_lab.middleware.hook_cli:main"
+scap-mcp = "coordination_lab.server.mcp_server:main"
+scap-install = "coordination_lab.middleware.install_hooks:main"
+scap-watch = "coordination_lab.monitor:main"
+scap-demo = "coordination_lab.demo:main"
+
+[tool.setuptools.packages.find]
+include = ["coordination_lab*"]

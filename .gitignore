@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Test / fuzz / benchmark runtime artifacts
+.pytest_cache/
+.hypothesis/
+.coverage
+htmlcov/
+.scap/
+results/
+experiments/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
