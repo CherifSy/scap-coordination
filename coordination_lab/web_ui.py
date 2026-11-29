@@ -27,32 +27,108 @@ from coordination_lab.runtime import SCAPWorkspace
 
 
 def build_ui_payload(db_path: str | Path) -> dict[str, Any]:
-    """Read live contracts, leases, alerts, facts, assumptions, and worktree lanes cleanly."""
+    """Read live dashboard state in a SINGLE read-only SQLite connection (zero write contention)."""
     path = Path(db_path)
-    with SCAPWorkspace(db_path=path) as ws:
-        snap = ws.status_snapshot()
-
-    # Also read assumptions & optional worktree_lanes for the visual dependency graph
-    assumptions: list[dict[str, Any]] = []
-    worktrees: list[dict[str, Any]] = []
-    conn = sqlite3.connect(str(path), timeout=5.0)
+    now = time.time()
+    conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
-        rows = conn.execute("SELECT * FROM assumptions ORDER BY created_at DESC LIMIT 100").fetchall()
-        assumptions = [dict(r) for r in rows]
-        tbl = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='worktree_lanes'"
-        ).fetchone()
-        if tbl is not None:
-            wt_rows = conn.execute("SELECT * FROM worktree_lanes ORDER BY agent_id ASC").fetchall()
-            worktrees = [dict(r) for r in wt_rows]
+        tables = {
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        contracts = (
+            [
+                {
+                    "contract_id": r["contract_id"],
+                    "version": int(r["version"]),
+                    "spec": json.loads(r["spec_json"]),
+                    "owner_agent": r["owner_agent"],
+                    "validator_name": r["validator_name"],
+                    "status": r["status"],
+                    "updated_at": r["updated_at"],
+                }
+                for r in conn.execute("SELECT * FROM contracts ORDER BY contract_id").fetchall()
+            ]
+            if "contracts" in tables
+            else []
+        )
+        leases = (
+            [dict(r) for r in conn.execute("SELECT * FROM leases WHERE expires_at > ? ORDER BY resource_key", (now,)).fetchall()]
+            if "leases" in tables
+            else []
+        )
+        events = (
+            [
+                {
+                    "event_id": int(r["event_id"]),
+                    "trigger_agent": r["trigger_agent"],
+                    "contract_id": r["contract_id"],
+                    "old_version": int(r["old_version"]),
+                    "new_version": int(r["new_version"]),
+                    "affected_agents": json.loads(r["affected_agents_json"]),
+                    "affected_assumptions": json.loads(r["affected_assumptions_json"]),
+                    "delta_payload": json.loads(r["delta_json"]),
+                    "reason": r["reason"],
+                    "created_at": r["created_at"],
+                }
+                for r in conn.execute("SELECT * FROM invalidation_events ORDER BY event_id DESC LIMIT 50").fetchall()
+            ][::-1]
+            if "invalidation_events" in tables
+            else []
+        )
+        facts = (
+            [
+                {
+                    "fact_id": r["fact_id"],
+                    "agent_id": r["agent_id"],
+                    "subject": r["subject"],
+                    "claim": json.loads(r["claim_json"]),
+                    "evidence_command": r["evidence_command"],
+                    "evidence_output": r["evidence_output"],
+                    "evidence_hash": r["evidence_hash"],
+                    "created_at": r["created_at"],
+                }
+                for r in conn.execute("SELECT * FROM verified_facts ORDER BY created_at DESC LIMIT 30").fetchall()
+            ][::-1]
+            if "verified_facts" in tables
+            else []
+        )
+        dead_ends = (
+            [dict(r) for r in conn.execute("SELECT * FROM dead_ends ORDER BY created_at DESC LIMIT 30").fetchall()]
+            if "dead_ends" in tables
+            else []
+        )
+        assumptions = (
+            [dict(r) for r in conn.execute("SELECT * FROM assumptions WHERE status IN ('active','invalidated') ORDER BY created_at DESC LIMIT 100").fetchall()]
+            if "assumptions" in tables
+            else []
+        )
+        worktrees = (
+            [dict(r) for r in conn.execute("SELECT * FROM worktree_lanes ORDER BY agent_id ASC").fetchall()]
+            if "worktree_lanes" in tables
+            else []
+        )
+        neg_count = (
+            int(conn.execute("SELECT COUNT(*) FROM trajectory_events WHERE reward_signal < 0").fetchone()[0])
+            if "trajectory_events" in tables
+            else 0
+        )
     finally:
         conn.close()
 
-    snap["assumptions"] = assumptions
-    snap["worktrees"] = worktrees
-    snap["server_time"] = time.time()
-    return snap
+    return {
+        "db_path": str(path),
+        "contracts": contracts,
+        "active_leases": leases,
+        "invalidation_events": events,
+        "verified_facts": facts,
+        "dead_ends": dead_ends,
+        "assumptions": assumptions,
+        "worktrees": worktrees,
+        "dpo_pairs_count": neg_count,
+        "server_time": now,
+    }
 
 
 DASHBOARD_HTML = """<!doctype html>
@@ -203,13 +279,13 @@ DASHBOARD_HTML = """<!doctype html>
       clearEl(svg);
       const ns = 'http://www.w3.org/2000/svg';
 
-      const contracts = (data.contracts || []).slice(0, 7);
+      const contracts = (data.contracts || []).slice(0, 20);
       const assumptions = data.assumptions || [];
       const agentSet = new Set();
       (data.worktrees || []).forEach(w => agentSet.add(w.agent_id));
       assumptions.forEach(a => agentSet.add(a.agent_id));
       (data.active_leases || []).forEach(l => agentSet.add(l.holder_agent));
-      const agents = Array.from(agentSet).slice(0, 7);
+      const agents = Array.from(agentSet).slice(0, 20);
 
       const branchByAgent = {};
       (data.worktrees || []).forEach(w => { branchByAgent[w.agent_id] = w.branch_name; });
@@ -421,11 +497,28 @@ def create_scap_ui_server(
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return  # Keep terminal clean
 
+        def _check_localhost_host(self) -> bool:
+            host_hdr = (self.headers.get("Host") or "").split(":")[0].lower()
+            return host_hdr in {"127.0.0.1", "localhost", ""}
+
+        def _send_security_headers(self) -> None:
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'",
+            )
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_localhost_host():
+                self.send_response(403)
+                self.end_headers()
+                return
+
             if self.path in ("/", "/index.html"):
                 body = DASHBOARD_HTML.encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._send_security_headers()
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -436,6 +529,7 @@ def create_scap_ui_server(
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")
+                self._send_security_headers()
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)

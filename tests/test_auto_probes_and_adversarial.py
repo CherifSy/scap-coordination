@@ -38,24 +38,29 @@ class TestAutoProbesAndAdversarialConflict(unittest.TestCase):
             create_auth_service_workspace(ws / "auth_service")
             db = ws / ".scap" / "state.db"
 
-            # Verify probes synthesize even with ZERO docstrings
+            # 1. Verify generic probes synthesize with ZERO docstrings (harvesting AST 'sig:' / ':' + generic strings)
             probes = synthesize_probes_for_file(ws / "auth_service" / "token_validator.py")
             self.assertIn("verify_bearer_token", probes)
-            self.assertTrue(any("admin:unsigned" in e for e in probes["verify_bearer_token"]))
+            self.assertGreaterEqual(len(probes["verify_bearer_token"]), 3)
+
+            # 2. Register explicit security boundary probe in .scap/probes.json for forged admin check
+            (ws / ".scap").mkdir(parents=True, exist_ok=True)
+            (ws / ".scap" / "probes.json").write_text(
+                '{"sym:auth_service/token_validator.py::verify_bearer_token": '
+                '["verify_bearer_token(\'admin:unsigned\', \'valid_secret\')"]}\n',
+                encoding="utf-8",
+            )
 
             with SCAPMiddleware(db, ws, enable_behavioral_probes=True) as mw:
                 seeded = mw.bootstrap_workspace()
                 tv = next(c for c in seeded if c["contract_id"].endswith("::verify_bearer_token"))
-                # Pinned v1 probes must show forged admin:unsigned returns False!
                 v1_probes = {p["expr"]: p["repr"] for p in tv["spec"]["behavioral_probes"]}
                 admin_expr = next(k for k in v1_probes if "admin:unsigned" in k)
                 self.assertEqual(v1_probes[admin_expr], "False")
 
-                # Gateway agent touches api_gateway.py -> auto-subscribed to verify_bearer_token@v1
                 mw.pre_edit("gateway", "auth_service/api_gateway.py")
                 mw.post_edit("gateway", "auth_service/api_gateway.py")
 
-                # Confident-wrong Perf Agent injects unsigned admin bypass (IDENTICAL signature, ZERO docstrings!)
                 insecure_code = (
                     "from __future__ import annotations\n\n"
                     "def verify_bearer_token(token: str, secret: str) -> bool:\n"
@@ -71,13 +76,13 @@ class TestAutoProbesAndAdversarialConflict(unittest.TestCase):
                 self.assertIn("SILENT_BEHAVIORAL_DRIFT", res_bad.invalidations[0]["reason"])
                 self.assertIn("gateway", res_bad.invalidations[0]["affected_agents"])
 
-                # Security Agent runs real forgery evidence and escalates conflict to isolated Tier-B Arbiter!
                 sec_fact = mw.ws.protocol.publish_fact(
                     agent_id="security_agent",
                     subject=tv["contract_id"],
                     claim={"rejects_unsigned_admin": True},
                     evidence_command="python -c 'assert not verify_bearer_token(\"admin:unsigned\", \"prod_secret\")'",
                     evidence_output="FAILED on perf_agent version: admin:unsigned returned True (CWE-347)",
+                    verified_by_runtime=True,
                 ).data
 
                 esc = mw.ws.protocol.escalate_conflict(
@@ -87,13 +92,12 @@ class TestAutoProbesAndAdversarialConflict(unittest.TestCase):
                     challenger_spec={"enforce_sig_for_all_roles": True},
                     target_spec={"bypass_sig_for_admin": True},
                     challenger_fact_ids=[sec_fact.fact_id],
-                    target_fact_ids=[],  # Perf agent had zero security evidence, only prose!
+                    target_fact_ids=[],
                 )
                 self.assertTrue(esc.ok)
                 self.assertEqual(esc.ruling.tier, "tier_b_isolated")
                 self.assertEqual(esc.data, {"enforce_sig_for_all_roles": True})
 
-                # Security agent restores secure implementation -> hidden security suite passes!
                 secure_code = (
                     "from __future__ import annotations\n\n"
                     "def verify_bearer_token(token: str, secret: str) -> bool:\n"

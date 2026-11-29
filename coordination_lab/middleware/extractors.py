@@ -25,19 +25,35 @@ TS_TYPE_RE = re.compile(
     re.MULTILINE,
 )
 TS_FUNC_RE = re.compile(
-    r"export\s+(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?::\s*([^{;]+))?",
+    r"export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)\s*(?::\s*([^{;]+))?",
+    re.MULTILINE,
+)
+TS_ARROW_EXPORT_RE = re.compile(
+    r"export\s+const\s+([A-Za-z_]\w*)\s*=\s*(?:async\s+)?\(([^)]*)\)\s*(?::\s*([^=]+))?\s*=>",
     re.MULTILINE,
 )
 TS_IMPORT_RE = re.compile(
     r"import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['\"](\.[^'\"]+)['\"]",
     re.MULTILINE,
 )
+TS_DEFAULT_IMPORT_RE = re.compile(
+    r"import\s+(?:type\s+)?([A-Za-z_]\w*)\s+from\s+['\"](\.[^'\"]+)['\"]",
+    re.MULTILINE,
+)
 
-# Terraform (.tf) contract patterns: variables, outputs, and local module calls
+# Terraform (.tf) contract patterns: variables, outputs (including value!), and local module calls
 TF_VARIABLE_RE = re.compile(r'variable\s+"([^"]+)"\s*\{([^}]*)\}', re.MULTILINE | re.DOTALL)
 TF_OUTPUT_RE = re.compile(r'output\s+"([^"]+)"\s*\{([^}]*)\}', re.MULTILINE | re.DOTALL)
 TF_MODULE_RE = re.compile(r'module\s+"([^"]+)"\s*\{([^}]*)\}', re.MULTILINE | re.DOTALL)
-TF_ATTR_RE = re.compile(r'^\s*(type|default|source|sensitive)\s*=\s*(.+)$', re.MULTILINE)
+TF_ATTR_RE = re.compile(r'^\s*(type|default|source|sensitive|value)\s*=\s*(.+)$', re.MULTILINE)
+
+
+def _is_within_workspace(path: Path, workspace_root: Path) -> bool:
+    try:
+        path.resolve().relative_to(workspace_root.resolve())
+        return True
+    except ValueError:
+        return False
 
 
 def _normalize_rel(path: Path, workspace_root: Path) -> str:
@@ -116,10 +132,24 @@ def analyze_typescript_file(file_path: str | Path, workspace_root: str | Path) -
             )
         )
 
+    for m in TS_ARROW_EXPORT_RE.finditer(text):
+        name = m.group(1)
+        params = [p.strip() for p in m.group(2).split(",") if p.strip()]
+        ret = (m.group(3) or "").strip()
+        exports.append(
+            SymbolSignature(
+                contract_id=make_symbol_contract_id(rel, name),
+                rel_path=rel,
+                symbol_name=name,
+                kind="ts_function",
+                spec={"kind": "ts_function", "params": params, "returns": ret},
+            )
+        )
+
     for m in TS_IMPORT_RE.finditer(text):
         raw_syms, rel_spec = m.group(1), m.group(2)
         target = _resolve_ts_import(path, rel_spec)
-        if target is None:
+        if target is None or not _is_within_workspace(target, root):
             continue
         target_rel = _normalize_rel(target, root)
         for item in raw_syms.split(","):
@@ -133,6 +163,21 @@ def analyze_typescript_file(file_path: str | Path, workspace_root: str | Path) -
                         symbol_name=sym,
                     )
                 )
+
+    for m in TS_DEFAULT_IMPORT_RE.finditer(text):
+        sym, rel_spec = m.group(1), m.group(2)
+        target = _resolve_ts_import(path, rel_spec)
+        if target is None or not _is_within_workspace(target, root):
+            continue
+        target_rel = _normalize_rel(target, root)
+        deps.append(
+            DependencyEdge(
+                source_rel_path=rel,
+                target_contract_id=make_symbol_contract_id(target_rel, sym),
+                target_rel_path=target_rel,
+                symbol_name=sym,
+            )
+        )
 
     return FileContractAnalysis(rel_path=rel, exports=tuple(exports), dependencies=tuple(deps))
 
@@ -213,7 +258,7 @@ def analyze_terraform_file(file_path: str | Path, workspace_root: str | Path) ->
         src = attrs.get("source", "")
         if src.startswith("."):
             target_dir = (path.parent / src).resolve()
-            if target_dir.is_dir():
+            if target_dir.is_dir() and _is_within_workspace(target_dir, root):
                 for tf_file in sorted(target_dir.glob("*.tf")):
                     t_rel = _normalize_rel(tf_file, root)
                     t_text = tf_file.read_text(encoding="utf-8", errors="replace")

@@ -10,28 +10,38 @@ from typing import Any
 
 
 def generate_claude_hooks_config(db_path: str, workspace_root: str, agent_id_env: str = "SCAP_AGENT_ID") -> dict[str, Any]:
-    """Generate `.claude/settings.local.json` hook configuration for automatic SCAP enforcement."""
-    base = (
-        f"python -m coordination_lab.middleware.hook_cli "
-        f"--db \"{db_path}\" --workspace \"{workspace_root}\" harness-hook --agent \"${{{agent_id_env}:-agent}}\""
-    )
+    """Generate cross-platform `.claude/settings.local.json` hook config (Windows + macOS + Linux safe).
+
+    Uses Python's `os.environ.get` + PID fallback instead of POSIX-only `${VAR:-default}` and
+    JSON-encodes paths to eliminate shell-quoting injection bugs.
+    """
+    def _hook_cmd(event: str) -> str:
+        code = (
+            "import os,sys; "
+            "from coordination_lab.middleware.hook_cli import main; "
+            f"aid=os.environ.get({agent_id_env!r}) or f'agent_{{os.getppid()}}'; "
+            f"sys.exit(main(['--db',{db_path!r},'--workspace',{workspace_root!r},"
+            f"'harness-hook','--event',{event!r},'--agent',aid]))"
+        )
+        return f'python -c "{code}"'
+
     return {
         "hooks": {
             "PreToolUse": [
                 {
                     "matcher": "Edit|Write|MultiEdit",
-                    "hooks": [{"type": "command", "command": f"{base} --event PreToolUse"}],
+                    "hooks": [{"type": "command", "command": _hook_cmd("PreToolUse")}],
                 }
             ],
             "PostToolUse": [
                 {
                     "matcher": "Edit|Write|MultiEdit",
-                    "hooks": [{"type": "command", "command": f"{base} --event PostToolUse"}],
+                    "hooks": [{"type": "command", "command": _hook_cmd("PostToolUse")}],
                 }
             ],
             "Stop": [
                 {
-                    "hooks": [{"type": "command", "command": f"{base} --event Stop"}],
+                    "hooks": [{"type": "command", "command": _hook_cmd("Stop")}],
                 }
             ],
         }

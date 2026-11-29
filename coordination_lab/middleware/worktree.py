@@ -61,10 +61,12 @@ def detect_git_branch(worktree_path: str | Path) -> str:
 
 
 def check_git_text_merge_clean(repo_root: str | Path, branch_a: str, branch_b: str) -> bool | None:
-    """Use `git merge-tree --write-tree` (non-destructive, read-only) to check if Git sees 0 text conflicts."""
+    """Use `git merge-tree --write-tree -- branch_a branch_b` (read-only, option-injection safe)."""
+    if branch_a.startswith("-") or branch_b.startswith("-"):
+        return None
     try:
         proc = subprocess.run(
-            ["git", "merge-tree", "--write-tree", branch_a, branch_b],
+            ["git", "merge-tree", "--write-tree", "--", branch_a, branch_b],
             cwd=str(Path(repo_root).resolve()),
             shell=False,
             capture_output=True,
@@ -99,9 +101,21 @@ class WorktreeCoordinator:
                     agent_id TEXT PRIMARY KEY,
                     branch_name TEXT NOT NULL,
                     worktree_path TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
                     updated_at REAL NOT NULL
                 );
                 """
+            )
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(worktree_lanes)").fetchall()}
+            if "status" not in cols:
+                self._conn.execute("ALTER TABLE worktree_lanes ADD COLUMN status TEXT NOT NULL DEFAULT 'active';")
+
+    def abandon_worktree(self, agent_id: str) -> None:
+        """Mark an abandoned/experimental branch lane so its changes do not block other branches."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE worktree_lanes SET status = 'abandoned', updated_at = ? WHERE agent_id = ?",
+                (time.time(), agent_id),
             )
 
     def close(self) -> None:
@@ -213,6 +227,8 @@ class WorktreeCoordinator:
                 live = mw.ws.state.get_contract(cid)
                 if live is not None and (live.version > ver or status == AssumptionStatus.INVALIDATED):
                     owner_lane = self.get_worktree(live.owner_agent)
+                    if owner_lane is not None and owner_lane.get("status") == "abandoned":
+                        continue  # Never let an abandoned throwaway branch block active branches!
                     conflicts.append(
                         {
                             "contract_id": cid,

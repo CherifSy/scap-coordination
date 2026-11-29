@@ -137,6 +137,7 @@ class SCAPProtocol:
         claim: dict[str, Any],
         evidence_command: str,
         evidence_output: str,
+        verified_by_runtime: bool = False,
     ) -> ProtocolActionResult:
         try:
             fact: VerifiedFact = self.diff_bus.publish_fact(
@@ -145,13 +146,19 @@ class SCAPProtocol:
                 claim=claim,
                 evidence_command=evidence_command,
                 evidence_output=evidence_output,
+                verified_by_runtime=verified_by_runtime,
             )
             self.trajectory.record(
                 agent_id=agent_id,
                 action="publish_fact",
                 outcome="verified_fact_published",
                 reward_signal=+0.4,
-                payload={"subject": subject, "fact_id": fact.fact_id, "evidence_hash": fact.evidence_hash},
+                payload={
+                    "subject": subject,
+                    "fact_id": fact.fact_id,
+                    "evidence_hash": fact.evidence_hash,
+                    "verified_by_runtime": verified_by_runtime,
+                },
             )
             return ProtocolActionResult(ok=True, message="VerifiedFact published.", data=fact)
         except UnverifiedFactError as exc:

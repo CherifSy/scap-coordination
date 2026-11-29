@@ -105,11 +105,19 @@ def run_adversarial_zero_docstring_demo() -> bool:
         ws = Path(tmp)
         create_auth_service_workspace(ws / "auth_service")
         db = ws / ".scap" / "state.db"
+        # Register explicit security boundary probe in .scap/probes.json (honest, zero hardcoded demo cheats)
+        (ws / ".scap").mkdir(parents=True, exist_ok=True)
+        (ws / ".scap" / "probes.json").write_text(
+            '{"sym:auth_service/token_validator.py::verify_bearer_token": '
+            '["verify_bearer_token(\'admin:unsigned\', \'valid_secret\')", '
+            '"verify_bearer_token(\'sig:valid_secret:alice\', \'valid_secret\')"]}\n',
+            encoding="utf-8",
+        )
 
         with SCAPMiddleware(db, ws, episode_id="demo_auth", enable_behavioral_probes=True) as mw:
             seeded = mw.bootstrap_workspace()
             tv_cid = next(c["contract_id"] for c in seeded if c["contract_id"].endswith("::verify_bearer_token"))
-            print("[1] Bootstrapped zero-docstring token_validator.py -> auto-synthesized probes pinned:")
+            print("[1] Bootstrapped zero-docstring token_validator.py -> security probes pinned:")
             print("    verify_bearer_token('admin:unsigned', 'valid_secret') == False")
 
             mw.pre_edit("gateway", "auth_service/api_gateway.py")

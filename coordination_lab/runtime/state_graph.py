@@ -1,13 +1,16 @@
-"""Layer 1: SQLite-backed Shared Live State Graph with CAS, Leases, and Invalidation Bus."""
+"""Layer 1: SQLite-backed Shared Live State Graph with BEGIN IMMEDIATE, CAS, Leases, and Invalidation Bus."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
 import json
+import secrets
 import sqlite3
 import threading
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .models import (
     Assumption,
@@ -28,90 +31,173 @@ class LeaseConflictError(RuntimeError):
     """Raised when an agent cannot acquire or hold the required lease."""
 
 
+class AgentAuthError(PermissionError):
+    """Raised when a caller provides an invalid session token for a registered agent."""
+
+
 class StateGraph:
     """Versioned shared truth store for multi-agent coordination.
 
-    Guarantees:
-    - Atomic Compare-And-Swap (CAS) on all Contract updates (stale writes fail closed).
-    - Exclusive/read leases with automatic expiry cleanup.
-    - Deterministic invalidation of subscribed Assumptions whenever a Contract bumps
-      or an explicit falsification is recorded.
-    - Per-agent unread invalidation inbox so agents interrupt stale work immediately.
+    v0.3 Hardening:
+    - Uses `isolation_level=None` with explicit `BEGIN IMMEDIATE` write transactions so
+      concurrent OS processes wait cleanly on `busy_timeout` instead of failing on WAL read->write upgrades.
+    - Asserts `rowcount == 1` on optimistic CAS updates.
+    - Read-only `list_active_leases()` (never runs a DELETE write during dashboard reads).
+    - Supports assumption superseding & acknowledgement so removed imports never deadlock `pre_complete`.
+    - Optional session tokens to prevent agent impersonation across MCP/CLI calls.
     """
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.db_path = str(db_path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        self._conn = sqlite3.connect(
+            self.db_path,
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
     def _init_schema(self) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("PRAGMA busy_timeout=10000;")
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=15000;")
             if self.db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS contracts (
-                    contract_id TEXT PRIMARY KEY,
-                    version INTEGER NOT NULL,
-                    spec_json TEXT NOT NULL,
-                    owner_agent TEXT NOT NULL,
-                    validator_name TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'active',
-                    updated_at REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS assumptions (
-                    assumption_id TEXT PRIMARY KEY,
-                    agent_id TEXT NOT NULL,
-                    contract_id TEXT NOT NULL,
-                    expected_version INTEGER NOT NULL,
-                    premise TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    invalidation_reason TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL,
-                    FOREIGN KEY (contract_id) REFERENCES contracts(contract_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS leases (
-                    resource_key TEXT NOT NULL,
-                    holder_agent TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    base_version INTEGER NOT NULL,
-                    acquired_at REAL NOT NULL,
-                    expires_at REAL NOT NULL,
-                    PRIMARY KEY (resource_key, holder_agent)
-                );
-
-                CREATE TABLE IF NOT EXISTS invalidation_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    trigger_agent TEXT NOT NULL,
-                    contract_id TEXT NOT NULL,
-                    old_version INTEGER NOT NULL,
-                    new_version INTEGER NOT NULL,
-                    affected_agents_json TEXT NOT NULL,
-                    affected_assumptions_json TEXT NOT NULL,
-                    delta_json TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS agent_event_cursors (
-                    agent_id TEXT PRIMARY KEY,
-                    last_seen_event_id INTEGER NOT NULL DEFAULT 0
-                );
-                """
-            )
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS contracts (
+                        contract_id TEXT PRIMARY KEY,
+                        version INTEGER NOT NULL,
+                        spec_json TEXT NOT NULL,
+                        owner_agent TEXT NOT NULL,
+                        validator_name TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'active',
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS assumptions (
+                        assumption_id TEXT PRIMARY KEY,
+                        agent_id TEXT NOT NULL,
+                        contract_id TEXT NOT NULL,
+                        expected_version INTEGER NOT NULL,
+                        premise TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        invalidation_reason TEXT NOT NULL DEFAULT '',
+                        created_at REAL NOT NULL,
+                        FOREIGN KEY (contract_id) REFERENCES contracts(contract_id)
+                    );
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS leases (
+                        resource_key TEXT NOT NULL,
+                        holder_agent TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        base_version INTEGER NOT NULL,
+                        acquired_at REAL NOT NULL,
+                        expires_at REAL NOT NULL,
+                        PRIMARY KEY (resource_key, holder_agent)
+                    );
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS invalidation_events (
+                        event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        trigger_agent TEXT NOT NULL,
+                        contract_id TEXT NOT NULL,
+                        old_version INTEGER NOT NULL,
+                        new_version INTEGER NOT NULL,
+                        affected_agents_json TEXT NOT NULL,
+                        affected_assumptions_json TEXT NOT NULL,
+                        delta_json TEXT NOT NULL,
+                        reason TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS agent_event_cursors (
+                        agent_id TEXT PRIMARY KEY,
+                        last_seen_event_id INTEGER NOT NULL DEFAULT 0
+                    );
+                    """
+                )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS agent_sessions (
+                        agent_id TEXT PRIMARY KEY,
+                        token_hash TEXT NOT NULL,
+                        created_at REAL NOT NULL
+                    );
+                    """
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
     # ------------------------------------------------------------------
-    # Contracts (optimistic CAS)
+    # Optional Agent Session Auth (prevents cross-agent spoofing)
+    # ------------------------------------------------------------------
+    def register_agent_session(self, agent_id: str) -> str:
+        """Issue a fresh session token for `agent_id` (stored hashed in SQLite)."""
+        raw_token = secrets.token_hex(16)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        ts = now_ts()
+        with self._write_tx():
+            self._conn.execute(
+                """
+                INSERT INTO agent_sessions (agent_id, token_hash, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET
+                    token_hash = excluded.token_hash,
+                    created_at = excluded.created_at
+                """,
+                (agent_id, token_hash, ts),
+            )
+        return raw_token
+
+    def verify_agent_session(self, agent_id: str, session_token: str | None) -> None:
+        """If `agent_id` has registered a session token, require callers to present it."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_hash FROM agent_sessions WHERE agent_id = ?", (agent_id,)
+            ).fetchone()
+        if row is None:
+            return
+        if not session_token:
+            raise AgentAuthError(f"Agent '{agent_id}' requires a valid session_token.")
+        given_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+        if not secrets.compare_digest(row["token_hash"], given_hash):
+            raise AgentAuthError(f"Invalid session_token for agent '{agent_id}'.")
+
+    # ------------------------------------------------------------------
+    # Contracts (optimistic CAS + idempotent creation)
     # ------------------------------------------------------------------
     def create_contract(
         self,
@@ -119,9 +205,16 @@ class StateGraph:
         spec: dict[str, Any],
         owner_agent: str,
         validator_name: str = "",
+        exist_ok: bool = False,
     ) -> Contract:
         ts = now_ts()
-        with self._lock, self._conn:
+        with self._write_tx():
+            if exist_ok:
+                existing = self._conn.execute(
+                    "SELECT * FROM contracts WHERE contract_id = ?", (contract_id,)
+                ).fetchone()
+                if existing is not None:
+                    return self._row_to_contract(existing)
             self._conn.execute(
                 """
                 INSERT INTO contracts (contract_id, version, spec_json, owner_agent, validator_name, status, updated_at)
@@ -139,16 +232,11 @@ class StateGraph:
             updated_at=ts,
         )
 
-    def get_contract(self, contract_id: str) -> Contract | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM contracts WHERE contract_id = ?", (contract_id,)
-            ).fetchone()
-        if row is None:
-            return None
+    @staticmethod
+    def _row_to_contract(row: sqlite3.Row) -> Contract:
         return Contract(
             contract_id=row["contract_id"],
-            version=row["version"],
+            version=int(row["version"]),
             spec=json.loads(row["spec_json"]),
             owner_agent=row["owner_agent"],
             validator_name=row["validator_name"],
@@ -156,21 +244,23 @@ class StateGraph:
             updated_at=row["updated_at"],
         )
 
-    def list_contracts(self) -> list[Contract]:
+    def get_contract(self, contract_id: str) -> Contract | None:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM contracts ORDER BY contract_id").fetchall()
-        return [
-            Contract(
-                contract_id=r["contract_id"],
-                version=r["version"],
-                spec=json.loads(r["spec_json"]),
-                owner_agent=r["owner_agent"],
-                validator_name=r["validator_name"],
-                status=r["status"],
-                updated_at=r["updated_at"],
-            )
-            for r in rows
-        ]
+            row = self._conn.execute(
+                "SELECT * FROM contracts WHERE contract_id = ?", (contract_id,)
+            ).fetchone()
+        return self._row_to_contract(row) if row is not None else None
+
+    def list_contracts(self, prefix: str | None = None) -> list[Contract]:
+        with self._lock:
+            if prefix is None:
+                rows = self._conn.execute("SELECT * FROM contracts ORDER BY contract_id").fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM contracts WHERE contract_id LIKE ? ORDER BY contract_id",
+                    (prefix + "%",),
+                ).fetchall()
+        return [self._row_to_contract(r) for r in rows]
 
     def update_contract_cas(
         self,
@@ -180,10 +270,11 @@ class StateGraph:
         updater_agent: str,
         reason: str,
         require_exclusive_lease: bool = True,
+        new_status: str | None = None,
     ) -> tuple[Contract, InvalidationEvent | None]:
-        """Atomically update a Contract via CAS and invalidate all stale Assumptions."""
+        """Atomically update a Contract via BEGIN IMMEDIATE + CAS + rowcount verification."""
         ts = now_ts()
-        with self._lock, self._conn:
+        with self._write_tx():
             self._purge_expired_leases_unlocked(ts)
             if require_exclusive_lease:
                 lease_row = self._conn.execute(
@@ -212,16 +303,28 @@ class StateGraph:
 
             old_spec = json.loads(cur_row["spec_json"])
             new_version = current_version + 1
-            self._conn.execute(
+            final_status = new_status or cur_row["status"]
+            cur = self._conn.execute(
                 """
                 UPDATE contracts
-                SET version = ?, spec_json = ?, owner_agent = ?, updated_at = ?
+                SET version = ?, spec_json = ?, owner_agent = ?, status = ?, updated_at = ?
                 WHERE contract_id = ? AND version = ?
                 """,
-                (new_version, json.dumps(new_spec, sort_keys=True), updater_agent, ts, contract_id, expected_version),
+                (
+                    new_version,
+                    json.dumps(new_spec, sort_keys=True),
+                    updater_agent,
+                    final_status,
+                    ts,
+                    contract_id,
+                    expected_version,
+                ),
             )
+            if cur.rowcount != 1:
+                raise CASConflictError(
+                    f"Concurrent CAS update detected on '{contract_id}' at v{expected_version}."
+                )
 
-            # Deterministically invalidate every active assumption pinned to older versions
             stale_rows = self._conn.execute(
                 """
                 SELECT assumption_id, agent_id FROM assumptions
@@ -273,7 +376,7 @@ class StateGraph:
                 spec=dict(new_spec),
                 owner_agent=updater_agent,
                 validator_name=cur_row["validator_name"],
-                status=cur_row["status"],
+                status=final_status,
                 updated_at=ts,
             )
             event = InvalidationEvent(
@@ -291,7 +394,7 @@ class StateGraph:
             return updated_contract, event
 
     # ------------------------------------------------------------------
-    # Assumptions & Subscriptions
+    # Assumptions, Superseding & Acknowledgement
     # ------------------------------------------------------------------
     def register_assumption(
         self,
@@ -300,10 +403,9 @@ class StateGraph:
         expected_version: int,
         premise: str,
     ) -> Assumption:
-        """Subscribe an agent to a contract version; flags immediately if already stale."""
         ts = now_ts()
         assumption_id = f"asmp_{uuid.uuid4().hex[:10]}"
-        with self._lock, self._conn:
+        with self._write_tx():
             row = self._conn.execute(
                 "SELECT version FROM contracts WHERE contract_id = ?", (contract_id,)
             ).fetchone()
@@ -316,6 +418,17 @@ class StateGraph:
             else:
                 status = AssumptionStatus.ACTIVE
                 reason = ""
+
+            # Supersede older active/invalidated assumptions by this agent on the same contract
+            if status == AssumptionStatus.ACTIVE:
+                self._conn.execute(
+                    """
+                    UPDATE assumptions
+                    SET status = ?
+                    WHERE agent_id = ? AND contract_id = ? AND status IN ('active', 'invalidated')
+                    """,
+                    (AssumptionStatus.SUPERSEDED.value, agent_id, contract_id),
+                )
 
             self._conn.execute(
                 """
@@ -337,6 +450,82 @@ class StateGraph:
             invalidation_reason=reason,
             created_at=ts,
         )
+
+    def supersede_agent_assumptions(
+        self,
+        agent_id: str,
+        contract_ids: list[str] | set[str],
+        reason: str = "Dependency removed",
+    ) -> int:
+        """Mark assumptions on removed imports as SUPERSEDED so `pre_complete` never deadlocks."""
+        cids = list(contract_ids)
+        if not cids:
+            return 0
+        placeholders = ",".join("?" for _ in cids)
+        with self._write_tx():
+            cur = self._conn.execute(
+                f"""
+                UPDATE assumptions
+                SET status = ?, invalidation_reason = ?
+                WHERE agent_id = ? AND contract_id IN ({placeholders}) AND status IN ('active', 'invalidated')
+                """,
+                (AssumptionStatus.SUPERSEDED.value, reason, agent_id, *cids),
+            )
+            return int(cur.rowcount)
+
+    def acknowledge_agent_assumptions(self, agent_id: str) -> list[str]:
+        """Explicitly sync/re-pin an agent's invalidated assumptions to current live contract versions."""
+        refreshed: list[str] = []
+        ts = now_ts()
+        with self._write_tx():
+            # Advance event cursor to latest
+            max_row = self._conn.execute("SELECT COALESCE(MAX(event_id), 0) AS m FROM invalidation_events").fetchone()
+            max_id = int(max_row["m"]) if max_row else 0
+            self._conn.execute(
+                """
+                INSERT INTO agent_event_cursors (agent_id, last_seen_event_id)
+                VALUES (?, ?)
+                ON CONFLICT(agent_id) DO UPDATE SET last_seen_event_id = excluded.last_seen_event_id
+                """,
+                (agent_id, max_id),
+            )
+
+            rows = self._conn.execute(
+                """
+                SELECT DISTINCT contract_id FROM assumptions
+                WHERE agent_id = ? AND status IN ('active', 'invalidated')
+                """,
+                (agent_id,),
+            ).fetchall()
+            for r in rows:
+                cid = r["contract_id"]
+                c_row = self._conn.execute(
+                    "SELECT version, status FROM contracts WHERE contract_id = ?", (cid,)
+                ).fetchone()
+                if c_row is None:
+                    continue
+                self._conn.execute(
+                    """
+                    UPDATE assumptions SET status = ?
+                    WHERE agent_id = ? AND contract_id = ? AND status IN ('active', 'invalidated')
+                    """,
+                    (AssumptionStatus.SUPERSEDED.value, agent_id, cid),
+                )
+                if c_row["status"] != "deleted":
+                    ver = int(c_row["version"])
+                    asmp_id = f"asmp_{uuid.uuid4().hex[:10]}"
+                    self._conn.execute(
+                        """
+                        INSERT INTO assumptions (
+                            assumption_id, agent_id, contract_id, expected_version,
+                            premise, status, invalidation_reason, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, '', ?)
+                        """,
+                        (asmp_id, agent_id, cid, ver, f"Explicitly acknowledged v{ver}", AssumptionStatus.ACTIVE.value, ts),
+                    )
+                    refreshed.append(f"{cid}@v{ver}")
+        return refreshed
 
     def get_agent_assumptions(
         self, agent_id: str, status: AssumptionStatus | None = None
@@ -367,7 +556,7 @@ class StateGraph:
         ]
 
     # ------------------------------------------------------------------
-    # Leases (Exclusive & Shared Read)
+    # Leases (Exclusive & Shared Read; read-only listing)
     # ------------------------------------------------------------------
     def _purge_expired_leases_unlocked(self, at_ts: float) -> None:
         self._conn.execute("DELETE FROM leases WHERE expires_at <= ?", (at_ts,))
@@ -381,7 +570,7 @@ class StateGraph:
     ) -> Lease:
         ts = now_ts()
         expires_at = ts + ttl_seconds
-        with self._lock, self._conn:
+        with self._write_tx():
             self._purge_expired_leases_unlocked(ts)
             existing = self._conn.execute(
                 "SELECT * FROM leases WHERE resource_key = ?", (resource_key,)
@@ -424,18 +613,19 @@ class StateGraph:
         )
 
     def release_lease(self, resource_key: str, agent_id: str) -> None:
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.execute(
                 "DELETE FROM leases WHERE resource_key = ? AND holder_agent = ?",
                 (resource_key, agent_id),
             )
 
     def list_active_leases(self) -> list[Lease]:
+        """Pure read-only query of non-expired leases (no write lock on dashboard reads)."""
         ts = now_ts()
-        with self._lock, self._conn:
-            self._purge_expired_leases_unlocked(ts)
+        with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM leases ORDER BY resource_key, holder_agent"
+                "SELECT * FROM leases WHERE expires_at > ? ORDER BY resource_key, holder_agent",
+                (ts,),
             ).fetchall()
         return [
             Lease(
@@ -450,11 +640,11 @@ class StateGraph:
         ]
 
     # ------------------------------------------------------------------
-    # Deterministic Invalidation Bus (Per-Agent Poll / Interrupt)
+    # Deterministic Invalidation Bus (Per-Agent Poll / Peek)
     # ------------------------------------------------------------------
     def poll_invalidations(self, agent_id: str, advance_cursor: bool = True) -> list[InvalidationEvent]:
         """Return unseen invalidation events affecting this agent."""
-        with self._lock, self._conn:
+        def _read_events() -> tuple[list[InvalidationEvent], int, int]:
             cur_row = self._conn.execute(
                 "SELECT last_seen_event_id FROM agent_event_cursors WHERE agent_id = ?",
                 (agent_id,),
@@ -488,8 +678,16 @@ class StateGraph:
                             created_at=r["created_at"],
                         )
                     )
+            return events, last_seen, max_id
 
-            if advance_cursor and max_id > last_seen:
+        if not advance_cursor:
+            with self._lock:
+                events, _ls, _mid = _read_events()
+                return events
+
+        with self._write_tx():
+            events, last_seen, max_id = _read_events()
+            if max_id > last_seen:
                 self._conn.execute(
                     """
                     INSERT INTO agent_event_cursors (agent_id, last_seen_event_id)

@@ -1,13 +1,14 @@
-"""Layer 3 (Phase 1): SQLite-backed Typed State Diff Bus for multi-process lossless handoffs."""
+"""Layer 3 (Phase 1): SQLite-backed Typed State Diff Bus with BEGIN IMMEDIATE & runtime-verified tagging."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import sqlite3
 import threading
 import uuid
-from typing import Any
+from typing import Any, Iterator
 
 from .models import DeadEnd, VerifiedFact, compute_evidence_hash, now_ts
 
@@ -17,52 +18,76 @@ class UnverifiedFactError(ValueError):
 
 
 class DiffBus:
-    """Persistent structured memory bus replacing lossy prose chat between workers.
-
-    Works both in-memory (`:memory:`) and across multiple OS processes when pointed
-    at a shared SQLite WAL file.
-
-    Stores:
-    - VerifiedFacts (must carry command + output + matching SHA-256 hash)
-    - DeadEnds (falsified hypotheses keyed by (scope, hypothesis_key) to stop duplicate search)
-    """
+    """Persistent structured memory bus replacing lossy prose chat between workers."""
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.db_path = str(db_path)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        self._conn = sqlite3.connect(
+            self.db_path,
+            timeout=15.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
+    @contextmanager
+    def _write_tx(self) -> Iterator[None]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                yield
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
     def _init_schema(self) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("PRAGMA busy_timeout=10000;")
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=15000;")
             if self.db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS verified_facts (
-                    fact_id TEXT PRIMARY KEY,
-                    agent_id TEXT NOT NULL,
-                    subject TEXT NOT NULL,
-                    claim_json TEXT NOT NULL,
-                    evidence_command TEXT NOT NULL,
-                    evidence_output TEXT NOT NULL,
-                    evidence_hash TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS dead_ends (
-                    scope TEXT NOT NULL,
-                    hypothesis_key TEXT NOT NULL,
-                    dead_end_id TEXT NOT NULL,
-                    agent_id TEXT NOT NULL,
-                    falsifying_evidence TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    PRIMARY KEY (scope, hypothesis_key)
-                );
-                """
-            )
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS verified_facts (
+                        fact_id TEXT PRIMARY KEY,
+                        agent_id TEXT NOT NULL,
+                        subject TEXT NOT NULL,
+                        claim_json TEXT NOT NULL,
+                        evidence_command TEXT NOT NULL,
+                        evidence_output TEXT NOT NULL,
+                        evidence_hash TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        verified_by_runtime INTEGER NOT NULL DEFAULT 0
+                    );
+                    """
+                )
+                # Backwards-compatible migration for existing DBs
+                cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(verified_facts)").fetchall()}
+                if "verified_by_runtime" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE verified_facts ADD COLUMN verified_by_runtime INTEGER NOT NULL DEFAULT 0;"
+                    )
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS dead_ends (
+                        scope TEXT NOT NULL,
+                        hypothesis_key TEXT NOT NULL,
+                        dead_end_id TEXT NOT NULL,
+                        agent_id TEXT NOT NULL,
+                        falsifying_evidence TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY (scope, hypothesis_key)
+                    );
+                    """
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
 
     def close(self) -> None:
         with self._lock:
@@ -75,6 +100,7 @@ class DiffBus:
         claim: dict[str, Any],
         evidence_command: str,
         evidence_output: str,
+        verified_by_runtime: bool = False,
     ) -> VerifiedFact:
         if not evidence_command.strip() or not evidence_output.strip():
             raise UnverifiedFactError(
@@ -88,15 +114,16 @@ class DiffBus:
             claim=dict(claim),
             evidence_command=evidence_command,
             evidence_output=evidence_output,
+            verified_by_runtime=verified_by_runtime,
         )
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """
                 INSERT INTO verified_facts (
                     fact_id, agent_id, subject, claim_json,
-                    evidence_command, evidence_output, evidence_hash, created_at
+                    evidence_command, evidence_output, evidence_hash, created_at, verified_by_runtime
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     fact.fact_id,
@@ -107,6 +134,7 @@ class DiffBus:
                     fact.evidence_output,
                     fact.evidence_hash,
                     fact.created_at,
+                    1 if fact.verified_by_runtime else 0,
                 ),
             )
         return fact
@@ -125,6 +153,7 @@ class DiffBus:
             evidence_output=r["evidence_output"],
             evidence_hash=r["evidence_hash"],
             created_at=r["created_at"],
+            verified_by_runtime=bool(r["verified_by_runtime"]),
         )
 
     def get_fact(self, fact_id: str) -> VerifiedFact | None:
@@ -158,34 +187,27 @@ class DiffBus:
             raise ValueError("DeadEnd requires non-empty falsifying_evidence.")
         ts = now_ts()
         dead_end_id = f"dead_{uuid.uuid4().hex[:10]}"
-        with self._lock, self._conn:
-            existing = self._conn.execute(
-                "SELECT * FROM dead_ends WHERE scope = ? AND hypothesis_key = ?",
-                (scope, hypothesis_key),
-            ).fetchone()
-            if existing is not None:
-                return DeadEnd(
-                    dead_end_id=existing["dead_end_id"],
-                    agent_id=existing["agent_id"],
-                    scope=existing["scope"],
-                    hypothesis_key=existing["hypothesis_key"],
-                    falsifying_evidence=existing["falsifying_evidence"],
-                    created_at=existing["created_at"],
-                )
+        with self._write_tx():
             self._conn.execute(
                 """
-                INSERT INTO dead_ends (scope, hypothesis_key, dead_end_id, agent_id, falsifying_evidence, created_at)
+                INSERT OR IGNORE INTO dead_ends (
+                    scope, hypothesis_key, dead_end_id, agent_id, falsifying_evidence, created_at
+                )
                 VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (scope, hypothesis_key, dead_end_id, agent_id, falsifying_evidence, ts),
             )
+            row = self._conn.execute(
+                "SELECT * FROM dead_ends WHERE scope = ? AND hypothesis_key = ?",
+                (scope, hypothesis_key),
+            ).fetchone()
         return DeadEnd(
-            dead_end_id=dead_end_id,
-            agent_id=agent_id,
-            scope=scope,
-            hypothesis_key=hypothesis_key,
-            falsifying_evidence=falsifying_evidence,
-            created_at=ts,
+            dead_end_id=row["dead_end_id"],
+            agent_id=row["agent_id"],
+            scope=row["scope"],
+            hypothesis_key=row["hypothesis_key"],
+            falsifying_evidence=row["falsifying_evidence"],
+            created_at=row["created_at"],
         )
 
     def is_dead_end(self, scope: str, hypothesis_key: str) -> bool:
@@ -220,7 +242,6 @@ class DiffBus:
         ]
 
     def build_handoff_snapshot(self, subject: str | None = None, scope: str | None = None) -> dict[str, Any]:
-        """Return a minimal, deterministic, lossless snapshot for a peer agent."""
         return {
             "verified_facts": [f.to_dict() for f in self.get_facts(subject=subject)],
             "dead_ends": [d.to_dict() for d in self.list_dead_ends(scope=scope)],

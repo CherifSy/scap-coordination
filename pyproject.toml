@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scap-coordination"
-version = "0.2.0"
+version = "0.3.0"
 description = "Drop-in MCP & hook guardrails catching same-signature Silent Behavioral Drift and agent sycophancy mid-flight across Python, TypeScript, and Terraform."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -1,9 +1,9 @@
-"""Automatic Python AST contract & cross-file dependency extractor (zero external deps).
+"""Hardened Python AST contract & cross-file dependency extractor.
 
-Eliminates manual contract declarations:
-- Extracts canonical public signatures for classes (fields + methods) and functions.
-- Resolves local relative/package imports (`from .models import SettlementRecord`) into
-  explicit `(target_rel_path, symbol_name)` dependency edges.
+v0.3 Fixes:
+- Enforces strict workspace containment (never resolves imports outside workspace_root).
+- Supports `from . import models`, `import pkg.models as m`, and `from .models import *`.
+- Captures function parameter defaults & decorators.
 """
 
 from __future__ import annotations
@@ -16,10 +16,10 @@ from typing import Any
 
 @dataclass(frozen=True)
 class SymbolSignature:
-    contract_id: str  # e.g. "sym:payment_service/models.py::SettlementRecord"
+    contract_id: str
     rel_path: str
     symbol_name: str
-    kind: str  # "class" | "function"
+    kind: str
     spec: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
@@ -51,10 +51,28 @@ def _unparse_safe(node: ast.AST | None) -> str:
         return "<expr>"
 
 
+def _is_within_workspace(path: Path, workspace_root: Path) -> bool:
+    try:
+        path.resolve().relative_to(workspace_root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def _extract_fn_signature(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, Any]:
     args: list[dict[str, str]] = []
-    for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs:
-        args.append({"name": a.arg, "annotation": _unparse_safe(a.annotation)})
+    pos_args = fn.args.posonlyargs + fn.args.args
+    defaults = [None] * (len(pos_args) - len(fn.args.defaults)) + list(fn.args.defaults)
+    for a, d in zip(pos_args, defaults):
+        entry = {"name": a.arg, "annotation": _unparse_safe(a.annotation)}
+        if d is not None:
+            entry["default"] = _unparse_safe(d)
+        args.append(entry)
+    for a, d in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+        entry = {"name": a.arg, "annotation": _unparse_safe(a.annotation)}
+        if d is not None:
+            entry["default"] = _unparse_safe(d)
+        args.append(entry)
     if fn.args.vararg:
         args.append({"name": "*" + fn.args.vararg.arg, "annotation": _unparse_safe(fn.args.vararg.annotation)})
     if fn.args.kwarg:
@@ -92,8 +110,7 @@ def _extract_class_signature(cls: ast.ClassDef) -> dict[str, Any]:
 
 def _normalize_rel(path: Path, workspace_root: Path) -> str:
     try:
-        rel = path.resolve().relative_to(workspace_root.resolve())
-        return rel.as_posix()
+        return path.resolve().relative_to(workspace_root.resolve()).as_posix()
     except ValueError:
         return path.as_posix()
 
@@ -104,7 +121,6 @@ def _resolve_import_target(
     module: str | None,
     level: int,
 ) -> Path | None:
-    """Resolve a local Python import (`from .models import X` or `from pkg.models import X`)."""
     if level > 0:
         base = importer_path.parent
         for _ in range(level - 1):
@@ -118,12 +134,24 @@ def _resolve_import_target(
         candidate = workspace_root.joinpath(*parts)
 
     py_file = candidate.with_suffix(".py")
-    if py_file.exists():
+    if py_file.is_file() and _is_within_workspace(py_file, workspace_root):
         return py_file
     init_file = candidate / "__init__.py"
-    if init_file.exists():
+    if init_file.is_file() and _is_within_workspace(init_file, workspace_root):
         return init_file
     return None
+
+
+def _list_exported_names(py_file: Path) -> list[str]:
+    try:
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    except (OSError, SyntaxError):
+        return []
+    names: list[str] = []
+    for n in tree.body:
+        if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("_"):
+            names.append(n.name)
+    return names
 
 
 def make_symbol_contract_id(rel_path: str, symbol_name: str) -> str:
@@ -131,12 +159,11 @@ def make_symbol_contract_id(rel_path: str, symbol_name: str) -> str:
 
 
 def analyze_python_file(file_path: str | Path, workspace_root: str | Path) -> FileContractAnalysis:
-    """Parse a Python source file to extract exported symbol contracts and local symbol imports."""
     path = Path(file_path).resolve()
     root = Path(workspace_root).resolve()
     rel_path = _normalize_rel(path, root)
 
-    if not path.exists() or path.suffix != ".py":
+    if not path.exists() or path.suffix != ".py" or not _is_within_workspace(path, root):
         return FileContractAnalysis(rel_path=rel_path, exports=(), dependencies=())
 
     source = path.read_text(encoding="utf-8")
@@ -152,13 +179,26 @@ def analyze_python_file(file_path: str | Path, workspace_root: str | Path) -> Fi
 
     exports: list[SymbolSignature] = []
     dependencies: list[DependencyEdge] = []
+    seen_dep_ids: set[str] = set()
+
+    def _add_dep(target_rel: str, sym_name: str) -> None:
+        cid = make_symbol_contract_id(target_rel, sym_name)
+        if cid not in seen_dep_ids:
+            seen_dep_ids.add(cid)
+            dependencies.append(
+                DependencyEdge(
+                    source_rel_path=rel_path,
+                    target_contract_id=cid,
+                    target_rel_path=target_rel,
+                    symbol_name=sym_name,
+                )
+            )
 
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
-            cid = make_symbol_contract_id(rel_path, node.name)
             exports.append(
                 SymbolSignature(
-                    contract_id=cid,
+                    contract_id=make_symbol_contract_id(rel_path, node.name),
                     rel_path=rel_path,
                     symbol_name=node.name,
                     kind="class",
@@ -166,32 +206,46 @@ def analyze_python_file(file_path: str | Path, workspace_root: str | Path) -> Fi
                 )
             )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
-            cid = make_symbol_contract_id(rel_path, node.name)
             exports.append(
                 SymbolSignature(
-                    contract_id=cid,
+                    contract_id=make_symbol_contract_id(rel_path, node.name),
                     rel_path=rel_path,
                     symbol_name=node.name,
                     kind="function",
                     spec=_extract_fn_signature(node),
                 )
             )
+        elif isinstance(node, ast.Import):
+            # Support `import pkg.models as m` -> subscribe to exported symbols in pkg/models.py
+            for alias in node.names:
+                target_file = _resolve_import_target(path, root, alias.name, 0)
+                if target_file is not None:
+                    t_rel = _normalize_rel(target_file, root)
+                    for sym_name in _list_exported_names(target_file):
+                        _add_dep(t_rel, sym_name)
         elif isinstance(node, ast.ImportFrom):
+            # Handle `from . import models` (module is None, alias.name is a sibling .py file!)
+            if node.module is None and node.level > 0:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub_target = _resolve_import_target(path, root, alias.name, node.level)
+                    if sub_target is not None:
+                        t_rel = _normalize_rel(sub_target, root)
+                        for sym_name in _list_exported_names(sub_target):
+                            _add_dep(t_rel, sym_name)
+                continue
+
             target_file = _resolve_import_target(path, root, node.module, node.level)
             if target_file is None:
                 continue
             target_rel = _normalize_rel(target_file, root)
             for alias in node.names:
                 if alias.name == "*":
-                    continue
-                dependencies.append(
-                    DependencyEdge(
-                        source_rel_path=rel_path,
-                        target_contract_id=make_symbol_contract_id(target_rel, alias.name),
-                        target_rel_path=target_rel,
-                        symbol_name=alias.name,
-                    )
-                )
+                    for sym_name in _list_exported_names(target_file):
+                        _add_dep(target_rel, sym_name)
+                else:
+                    _add_dep(target_rel, alias.name)
 
     return FileContractAnalysis(
         rel_path=rel_path,

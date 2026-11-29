@@ -126,6 +126,7 @@ class VerifiedFact:
     evidence_output: str
     evidence_hash: str
     created_at: float = field(default_factory=now_ts)
+    verified_by_runtime: bool = False
 
     @classmethod
     def create(
@@ -136,6 +137,7 @@ class VerifiedFact:
         claim: dict[str, Any],
         evidence_command: str,
         evidence_output: str,
+        verified_by_runtime: bool = False,
     ) -> "VerifiedFact":
         if not evidence_command.strip() or not evidence_output.strip():
             raise ValueError("VerifiedFact requires non-empty evidence_command and evidence_output.")
@@ -147,6 +149,7 @@ class VerifiedFact:
             evidence_command=evidence_command,
             evidence_output=evidence_output,
             evidence_hash=compute_evidence_hash(evidence_command, evidence_output),
+            verified_by_runtime=verified_by_runtime,
         )
 
     def to_dict(self) -> dict[str, Any]:

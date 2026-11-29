@@ -1,4 +1,4 @@
-"""Automatic SCAP Middleware: Multi-language AST + Behavioral Probe Fingerprinting + Hook Gates."""
+"""Hardened Automatic SCAP Middleware (v0.3): safe static default, path containment, deadlock-free."""
 
 from __future__ import annotations
 
@@ -25,8 +25,6 @@ from .extractors import analyze_source_file, scan_multi_language_workspace
 
 @dataclass(frozen=True)
 class HookDecision:
-    """Structured middleware decision returned to an agent harness (PreToolUse/PostToolUse/Stop)."""
-
     decision: str  # "allow" | "block"
     reason: str
     invalidations: list[dict[str, Any]] = field(default_factory=list)
@@ -41,10 +39,13 @@ class HookDecision:
 class SCAPMiddleware:
     """Zero-ceremony automatic coordination interceptor for real coding agents.
 
-    Tracks BOTH:
-    1. Structural Contracts (Python AST, TypeScript/JS interfaces & functions, JSON Schemas)
-    2. Behavioral Fingerprints (isolated execution of docstring or `.scap/probes.json` probes
-       so same-signature silent behavioral drift triggers deterministic peer invalidation!)
+    v0.3 Hardening:
+    - Safe static default (`enable_behavioral_probes=False`; opt-in via `True` or `--enable-probes`).
+    - Strict workspace path containment (blocks `../` traversal outside `workspace_root`).
+    - Supersedes assumptions for removed imports on `post_edit` (no permanent `pre_complete` deadlocks).
+    - Detects deleted exported symbols on `post_edit` and invalidates peers.
+    - Fails closed (`decision="block"`) if `post_edit` cannot commit a contract update.
+    - Explicit `acknowledge_agent(agent_id)` to clear backwards-compatible upstream changes cleanly.
     """
 
     def __init__(
@@ -52,8 +53,8 @@ class SCAPMiddleware:
         db_path: str | Path,
         workspace_root: str | Path,
         episode_id: str = "middleware_session",
-        lease_ttl_seconds: float = 120.0,
-        enable_behavioral_probes: bool = True,
+        lease_ttl_seconds: float = 45.0,
+        enable_behavioral_probes: bool = False,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.lease_ttl_seconds = lease_ttl_seconds
@@ -69,17 +70,19 @@ class SCAPMiddleware:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-    def _rel_path(self, file_path: str | Path) -> str:
-        p = Path(file_path)
-        p = p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
-        try:
-            return p.relative_to(self.workspace_root).as_posix()
-        except ValueError:
-            return p.as_posix()
-
     def _abs_path(self, file_path: str | Path) -> Path:
         p = Path(file_path)
-        return p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
+        resolved = p.resolve() if p.is_absolute() else (self.workspace_root / p).resolve()
+        try:
+            resolved.relative_to(self.workspace_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"Path traversal blocked: '{file_path}' resolves outside workspace '{self.workspace_root}'."
+            ) from exc
+        return resolved
+
+    def _rel_path(self, abs_path: Path) -> str:
+        return abs_path.resolve().relative_to(self.workspace_root).as_posix()
 
     def _enrich_symbol_spec(
         self,
@@ -97,7 +100,6 @@ class SCAPMiddleware:
         if not self.enable_behavioral_probes or abs_path.suffix != ".py":
             return spec
 
-        # Priority: explicit configured + docstring probes + previously pinned probes, else auto-synthesized!
         explicit = list(
             dict.fromkeys(
                 configured_probes.get(contract_id, [])
@@ -114,17 +116,21 @@ class SCAPMiddleware:
 
         if exprs:
             observations = run_behavioral_probes(rel_path, symbol_name, exprs, self.workspace_root)
-            # Only persist auto-synthesized probes if at least one executed without NotImplementedError
+            if not observations:
+                # All probes were non-deterministic -> cleanly skip pinning!
+                return spec
             if probe_source == "auto_synthesized" and all(
                 o.get("status") in {"not_implemented", "import_error"} for o in observations
             ):
                 return spec
-            spec["probe_exprs"] = exprs
-            spec["behavioral_probes"] = observations
+            # Keep only deterministic probe expressions that survived the double-run check
+            stable_exprs = [o["expr"] for o in observations if o.get("expr") and not str(o["expr"]).startswith("<")]
+            if stable_exprs:
+                spec["probe_exprs"] = stable_exprs
+                spec["behavioral_probes"] = observations
         return spec
 
     def bootstrap_workspace(self, agent_id: str = "middleware") -> list[dict[str, Any]]:
-        """Seed v1 structural + behavioral contracts across Python, TS/JS, and JSON Schema files."""
         seeded: list[dict[str, Any]] = []
         configured_probes = load_configured_probes(self.workspace_root)
         for analysis in scan_multi_language_workspace(self.workspace_root):
@@ -152,18 +158,24 @@ class SCAPMiddleware:
                         configured_probes,
                         synth_probes,
                     )
-                    c = self.ws.state.create_contract(sym.contract_id, enriched, owner_agent=agent_id)
+                    c = self.ws.state.create_contract(sym.contract_id, enriched, owner_agent=agent_id, exist_ok=True)
                     seeded.append(c.to_dict())
         return seeded
 
-    def _ensure_dependency_assumptions(self, agent_id: str, abs_path: Path) -> list[str]:
-        """Auto-register active assumptions for all direct AND transitive local symbol imports."""
+    def _reconcile_dependency_assumptions(
+        self,
+        agent_id: str,
+        abs_path: Path,
+        prune_removed: bool = False,
+    ) -> list[str]:
+        """Auto-register transitive imports and optionally supersede assumptions for removed imports."""
         existing_active = {
             (a.contract_id, a.expected_version)
             for a in self.ws.state.get_agent_assumptions(agent_id, AssumptionStatus.ACTIVE)
         }
         configured_probes = load_configured_probes(self.workspace_root)
         registered: list[str] = []
+        current_dep_cids: set[str] = set()
         visited_files: set[Path] = set()
         queue: list[Path] = [abs_path]
 
@@ -177,6 +189,7 @@ class SCAPMiddleware:
                 continue
 
             for dep in analysis.dependencies:
+                current_dep_cids.add(dep.target_contract_id)
                 target_abs = (self.workspace_root / dep.target_rel_path).resolve()
                 if target_abs.exists() and target_abs not in visited_files:
                     queue.append(target_abs)
@@ -206,7 +219,9 @@ class SCAPMiddleware:
                                 configured_probes,
                                 synth_probes,
                             )
-                            self.ws.state.create_contract(sym.contract_id, enriched, owner_agent="middleware")
+                            self.ws.state.create_contract(
+                                sym.contract_id, enriched, owner_agent="middleware", exist_ok=True
+                            )
                     contract = self.ws.state.get_contract(dep.target_contract_id)
                 if contract is None:
                     continue
@@ -219,24 +234,51 @@ class SCAPMiddleware:
                     )
                     registered.append(f"{contract.contract_id}@v{contract.version}")
                     existing_active.add((contract.contract_id, contract.version))
+
+        if prune_removed:
+            rel_prefix = f"Auto-inferred import chain from {self._rel_path(abs_path)} -> "
+            obsolete = {
+                a.contract_id
+                for a in self.ws.state.get_agent_assumptions(agent_id)
+                if a.status in {AssumptionStatus.ACTIVE, AssumptionStatus.INVALIDATED}
+                and a.premise.startswith(rel_prefix)
+                and a.contract_id not in current_dep_cids
+            }
+            if obsolete:
+                self.ws.state.supersede_agent_assumptions(
+                    agent_id, obsolete, reason=f"Import removed from {self._rel_path(abs_path)}"
+                )
         return registered
 
+    def acknowledge_agent(self, agent_id: str) -> HookDecision:
+        """Explicitly acknowledge upstream changes (prevents dummy-edit workarounds)."""
+        refreshed = self.ws.state.acknowledge_agent_assumptions(agent_id)
+        return HookDecision(
+            decision="allow",
+            reason=f"Acknowledged and re-synced {len(refreshed)} contract assumption(s).",
+            auto_registered_assumptions=refreshed,
+        )
+
     def pre_edit(self, agent_id: str, file_path: str | Path) -> HookDecision:
-        """Intercept a file edit BEFORE bytes hit disk."""
-        abs_path = self._abs_path(file_path)
+        try:
+            abs_path = self._abs_path(file_path)
+        except ValueError as exc:
+            return HookDecision(decision="block", reason=str(exc))
+
         rel = self._rel_path(abs_path)
         file_lease_key = f"file:{rel}"
 
-        invalidations = self.ws.protocol.sync_agent(agent_id)
-        if invalidations:
+        # Peek unread invalidations WITHOUT advancing cursor so crashed retries cannot drop alerts!
+        unread = self.ws.state.poll_invalidations(agent_id, advance_cursor=False)
+        if unread:
             return HookDecision(
                 decision="block",
                 reason=(
-                    f"BLOCKED by SCAP Middleware: {len(invalidations)} upstream contract(s) "
-                    "(structural or behavioral) changed while you were working. Inspect `invalidations`, "
-                    "re-read upstream files, and retry your edit."
+                    f"BLOCKED by SCAP Middleware: {len(unread)} upstream contract(s) changed while you "
+                    "were working. Inspect `invalidations`, run `scap-hook ack --agent <id>` or "
+                    "`pre-complete` to acknowledge, then retry your edit."
                 ),
-                invalidations=[e.to_dict() for e in invalidations],
+                invalidations=[e.to_dict() for e in unread],
             )
 
         lease_res = self.ws.protocol.claim_lease(
@@ -252,7 +294,7 @@ class SCAPMiddleware:
                 active_blocking_leases=[l.to_dict() for l in self.ws.state.list_active_leases()],
             )
 
-        auto_asmps = self._ensure_dependency_assumptions(agent_id, abs_path)
+        auto_asmps = self._reconcile_dependency_assumptions(agent_id, abs_path, prune_removed=False)
         return HookDecision(
             decision="allow",
             reason=f"Lease acquired on '{file_lease_key}'.",
@@ -265,8 +307,11 @@ class SCAPMiddleware:
         file_path: str | Path,
         release_lease: bool = True,
     ) -> HookDecision:
-        """Intercept a file edit AFTER bytes hit disk: detect structural AND behavioral drift."""
-        abs_path = self._abs_path(file_path)
+        try:
+            abs_path = self._abs_path(file_path)
+        except ValueError as exc:
+            return HookDecision(decision="block", reason=str(exc))
+
         rel = self._rel_path(abs_path)
         file_lease_key = f"file:{rel}"
 
@@ -279,7 +324,8 @@ class SCAPMiddleware:
                 reason=f"Syntax error detected in '{rel}': {analysis.syntax_error}",
             )
 
-        auto_asmps = self._ensure_dependency_assumptions(agent_id, abs_path)
+        # Prune assumptions for imports removed during this edit!
+        auto_asmps = self._reconcile_dependency_assumptions(agent_id, abs_path, prune_removed=True)
         configured_probes = load_configured_probes(self.workspace_root)
         doc_probes = (
             discover_docstring_probes(abs_path, self.workspace_root)
@@ -294,8 +340,11 @@ class SCAPMiddleware:
 
         updated_contracts: list[dict[str, Any]] = []
         fired_invalidations: list[dict[str, Any]] = []
+        commit_errors: list[str] = []
+        present_cids: set[str] = set()
 
         for sym in analysis.exports:
+            present_cids.add(sym.contract_id)
             live = self.ws.state.get_contract(sym.contract_id)
             pinned_exprs = live.spec.get("probe_exprs", []) if live is not None else None
             enriched_spec = self._enrich_symbol_spec(
@@ -310,7 +359,9 @@ class SCAPMiddleware:
                 pinned_probe_exprs=pinned_exprs,
             )
             if live is None:
-                created = self.ws.state.create_contract(sym.contract_id, enriched_spec, owner_agent=agent_id)
+                created = self.ws.state.create_contract(
+                    sym.contract_id, enriched_spec, owner_agent=agent_id, exist_ok=True
+                )
                 updated_contracts.append(created.to_dict())
                 continue
 
@@ -345,8 +396,14 @@ class SCAPMiddleware:
                     },
                     evidence_command=f"scap_contract_fingerprint {rel}::{sym.symbol_name}",
                     evidence_output=json.dumps({"old": live.spec, "new": enriched_spec}, sort_keys=True),
+                    verified_by_runtime=True,
                 )
-                self.ws.protocol.claim_lease(agent_id, sym.contract_id, LeaseMode.EXCLUSIVE, self.lease_ttl_seconds)
+                lease_res = self.ws.protocol.claim_lease(
+                    agent_id, sym.contract_id, LeaseMode.EXCLUSIVE, self.lease_ttl_seconds
+                )
+                if not lease_res.ok:
+                    commit_errors.append(f"{sym.contract_id}: {lease_res.message}")
+                    continue
                 try:
                     commit = self.ws.protocol.commit_contract_delta(
                         ContractDelta(
@@ -364,9 +421,45 @@ class SCAPMiddleware:
                 if commit.ok and commit.data is not None:
                     updated_contracts.append(commit.data.to_dict())
                     fired_invalidations.extend(e.to_dict() for e in commit.invalidations)
+                else:
+                    commit_errors.append(f"{sym.contract_id}: {commit.message}")
+
+        # Detect DELETED exported symbols that used to exist in this file!
+        file_sym_prefix = f"sym:{rel}::"
+        for existing_c in self.ws.state.list_contracts(prefix=file_sym_prefix):
+            if existing_c.contract_id not in present_cids and existing_c.status != "deleted":
+                deleted_spec = {"kind": "deleted", "previous_kind": existing_c.spec.get("kind", "unknown")}
+                lease_res = self.ws.protocol.claim_lease(
+                    agent_id, existing_c.contract_id, LeaseMode.EXCLUSIVE, self.lease_ttl_seconds
+                )
+                if lease_res.ok:
+                    try:
+                        updated_c, ev = self.ws.state.update_contract_cas(
+                            contract_id=existing_c.contract_id,
+                            expected_version=existing_c.version,
+                            new_spec=deleted_spec,
+                            updater_agent=agent_id,
+                            reason=f"Auto-detected DELETED symbol '{existing_c.contract_id}' in '{rel}'",
+                            require_exclusive_lease=True,
+                            new_status="deleted",
+                        )
+                        updated_contracts.append(updated_c.to_dict())
+                        if ev is not None:
+                            fired_invalidations.append(ev.to_dict())
+                    finally:
+                        self.ws.protocol.release_lease(agent_id, existing_c.contract_id)
 
         if release_lease:
             self.ws.protocol.release_lease(agent_id, file_lease_key)
+
+        if commit_errors:
+            return HookDecision(
+                decision="block",
+                reason="FAIL-CLOSED: post_edit failed to commit contract update(s): " + "; ".join(commit_errors),
+                updated_contracts=updated_contracts,
+                invalidations=fired_invalidations,
+                auto_registered_assumptions=auto_asmps,
+            )
 
         return HookDecision(
             decision="allow",
@@ -381,22 +474,26 @@ class SCAPMiddleware:
         )
 
     def pre_complete(self, agent_id: str) -> HookDecision:
-        """Stop/Done Gate: blocks an agent if any structural or behavioral dependency drifted or is leased."""
         invalidations = self.ws.protocol.sync_agent(agent_id)
         if invalidations:
             return HookDecision(
                 decision="block",
                 reason=(
                     f"COMPLETION BLOCKED by SCAP Middleware: {len(invalidations)} upstream contract(s) "
-                    "changed while you were working. Inspect the exact `invalidations` delta (including "
-                    "`behavioral_probes`), update your code to match, and re-run your guarded edit."
+                    "changed while you were working. Inspect `invalidations`, update your code or run "
+                    "`scap-hook ack --agent <id>` if unaffected."
                 ),
                 invalidations=[e.to_dict() for e in invalidations],
             )
 
-        all_asmps = self.ws.state.get_agent_assumptions(agent_id)
+        # Ignore SUPERSEDED assumptions (e.g., removed imports) so agents never permanently deadlock!
+        live_asmps = [
+            a
+            for a in self.ws.state.get_agent_assumptions(agent_id)
+            if a.status in {AssumptionStatus.ACTIVE, AssumptionStatus.INVALIDATED}
+        ]
         latest_by_contract: dict[str, tuple[int, AssumptionStatus]] = {}
-        for a in all_asmps:
+        for a in live_asmps:
             prev = latest_by_contract.get(a.contract_id)
             if prev is None or a.expected_version > prev[0]:
                 latest_by_contract[a.contract_id] = (a.expected_version, a.status)
@@ -407,12 +504,13 @@ class SCAPMiddleware:
             if cid.startswith("sym:") and "::" in cid:
                 dep_files.add(cid[len("sym:") :].split("::", 1)[0])
             live = self.ws.state.get_contract(cid)
-            if live is not None and (live.version > ver or status == AssumptionStatus.INVALIDATED):
+            if live is not None and (live.version > ver or status == AssumptionStatus.INVALIDATED or live.status == "deleted"):
                 stale_deltas.append(
                     {
                         "contract_id": cid,
                         "agent_version": ver,
                         "live_version": live.version,
+                        "live_status": live.status,
                         "live_spec": live.spec,
                     }
                 )
@@ -422,7 +520,7 @@ class SCAPMiddleware:
                 decision="block",
                 reason=(
                     f"COMPLETION BLOCKED by SCAP Middleware: {len(stale_deltas)} dependency contract(s) "
-                    "are ahead of the version you built against. Update your file to match `live_spec`."
+                    "are ahead of the version you built against (or deleted). Update your file or run `ack`."
                 ),
                 invalidations=stale_deltas,
             )
@@ -453,7 +551,6 @@ class SCAPMiddleware:
         )
 
     def guarded_write_file(self, agent_id: str, file_path: str | Path, content: str) -> HookDecision:
-        """Atomically execute pre_edit -> write -> post_edit."""
         pre = self.pre_edit(agent_id, file_path)
         if pre.decision != "allow":
             return pre

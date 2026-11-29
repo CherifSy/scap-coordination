@@ -92,6 +92,7 @@ class SCAPWorkspace:
             claim={**claim, "exit_code": proc.returncode},
             evidence_command=cmd_str,
             evidence_output=output,
+            verified_by_runtime=True,
         )
         return {
             "ok": res.ok,

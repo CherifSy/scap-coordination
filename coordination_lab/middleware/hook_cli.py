@@ -33,25 +33,33 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", required=True, help="Workspace root directory")
     parser.add_argument("--episode", default="middleware_session")
     parser.add_argument(
+        "--enable-probes",
+        action="store_true",
+        help="Opt-in: execute literal behavioral probes in a secret-stripped isolated subprocess",
+    )
+    parser.add_argument(
         "--no-probes",
         action="store_true",
-        help="Static AST/TS/JSON-Schema/Terraform extraction only (zero code import execution)",
+        help="Static AST/TS/JSON-Schema/Terraform extraction only (default in v0.3)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("bootstrap", help="Auto-index all Python AST contracts in workspace")
+    sub.add_parser("bootstrap", help="Auto-index all multi-language contracts in workspace")
 
     p_pre = sub.add_parser("pre-edit", help="Run pre-edit lease & invalidation gate")
     p_pre.add_argument("--agent", required=True)
     p_pre.add_argument("--file", required=True)
 
-    p_post = sub.add_parser("post-edit", help="Run post-edit AST diff detector & broadcast invalidations")
+    p_post = sub.add_parser("post-edit", help="Run post-edit contract diff detector & broadcast invalidations")
     p_post.add_argument("--agent", required=True)
     p_post.add_argument("--file", required=True)
     p_post.add_argument("--keep-lease", action="store_true")
 
     p_stop = sub.add_parser("pre-complete", help="Stop/Done gate: block if any dependency is stale or leased")
     p_stop.add_argument("--agent", required=True)
+
+    p_ack = sub.add_parser("ack", help="Explicitly acknowledge backwards-compatible upstream changes")
+    p_ack.add_argument("--agent", required=True)
 
     p_gw = sub.add_parser("guarded-write", help="Atomically run pre-edit -> write file -> post-edit")
     p_gw.add_argument("--agent", required=True)
@@ -68,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         db_path=args.db,
         workspace_root=args.workspace,
         episode_id=args.episode,
-        enable_behavioral_probes=not args.no_probes,
+        enable_behavioral_probes=bool(args.enable_probes and not args.no_probes),
     ) as mw:
         if args.cmd == "bootstrap":
             seeded = mw.bootstrap_workspace()
@@ -83,6 +91,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "pre-complete":
             return _emit(mw.pre_complete(args.agent))
+
+        if args.cmd == "ack":
+            return _emit(mw.acknowledge_agent(args.agent))
 
         if args.cmd == "guarded-write":
             if args.content_file == "-":

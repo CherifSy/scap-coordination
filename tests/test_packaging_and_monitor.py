@@ -20,7 +20,7 @@ class TestPackagingAndMonitor(unittest.TestCase):
             create_pricing_service_workspace(ws_root / "pricing_service")
             db = ws_root / ".scap" / "state.db"
 
-            with SCAPMiddleware(db, ws_root) as mw:
+            with SCAPMiddleware(db, ws_root, enable_behavioral_probes=True) as mw:
                 mw.bootstrap_workspace()
                 mw.pre_edit("pricing", "pricing_service/pricing.py")
                 snap = mw.ws.status_snapshot()

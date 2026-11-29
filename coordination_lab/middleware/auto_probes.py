@@ -1,21 +1,15 @@
-"""Auto-synthesized deterministic behavioral probes for undocumented Python functions.
+"""Hardened auto-synthesized deterministic behavioral probes for pure undocumented Python functions.
 
-Solves the key limitation of docstring-only probes: most real production functions have
-NO docstrings and NO unit tests.
-
-How it works safely:
-1. **Side-effect safety filter (`is_safe_to_auto_probe`)**: inspects the function AST and
-   REFUSES to auto-probe any function that calls I/O, filesystem, network, subprocess,
-   database, or global mutation APIs (`open`, `os.*`, `subprocess.*`, `Path.write_*`,
-   `sqlite3`, `urllib`, `requests`, `shutil`, `socket`, etc.).
-2. **AST branch-literal harvesting**: scans `if`/`elif`/comparisons inside the function
-   body for concrete constants (e.g., `"vip"`, `"admin"`, `100`, `0`) so probes actually
-   hit real conditional branches instead of blind random noise.
-3. **Type-driven deterministic synthesis**: uses `hypothesis` strategies (seeded cleanly)
-   with a deterministic fallback to build up to `max_probes` concrete call expressions
-   (e.g., `verify_bearer_token('admin', 'secret')`).
-4. **Pinning**: the middleware pins the v1 synthesized probe expressions inside the
-   Contract spec so v2 re-executes the EXACT SAME inputs for apples-to-apples drift checks.
+v0.3 Security & Honesty Hardening:
+1. **Whole-module + transitive call-graph purity guard (`is_file_and_fn_safe_to_auto_probe`)**:
+   - Refuses auto-probing if the module imports ANY I/O, OS, network, DB, or non-deterministic module
+     (`os`, `subprocess`, `time`, `datetime`, `random`, `uuid`, `requests`, `sqlite3`, `pathlib`, etc.).
+   - Refuses auto-probing if the module contains executable top-level statements (blocks import-time RCE).
+   - Follows ALL local helper calls transitively (`looks_pure -> _helper_write -> open` => BLOCKED).
+   - Uses a strict allowlist of safe pure builtins instead of a leaky denylist.
+2. **Zero benchmark overfitting**:
+   - No hardcoded demo strings (`admin:unsigned`, etc.) — synthesizes strictly from generic type
+     boundaries + AST branch literals harvested from the function itself.
 """
 
 from __future__ import annotations
@@ -27,83 +21,202 @@ import random
 from typing import Any
 
 
-UNSAFE_CALL_NAMES: set[str] = {
-    "open",
-    "exec",
-    "eval",
-    "compile",
-    "__import__",
-    "input",
-    "system",
-    "popen",
-    "remove",
-    "unlink",
-    "rmdir",
-    "rmtree",
-    "rename",
-    "replace",
-    "mkdir",
-    "makedirs",
-    "write_text",
-    "write_bytes",
-    "chmod",
-    "chown",
-    "connect",
-    "urlopen",
-    "request",
-    "post",
-    "put",
-    "delete",
-    "patch",
-    "run",
-    "Popen",
-    "check_call",
-    "check_output",
-}
-
-UNSAFE_MODULE_ROOTS: set[str] = {
+UNSAFE_MODULES: set[str] = {
     "os",
+    "sys",
     "subprocess",
     "shutil",
     "socket",
     "urllib",
     "requests",
     "httpx",
+    "aiohttp",
     "sqlite3",
     "pathlib",
     "tempfile",
     "ftplib",
     "smtplib",
+    "ctypes",
+    "importlib",
+    "pickle",
+    "shelve",
+    "glob",
+    "io",
+    "logging",
+    "threading",
+    "multiprocessing",
+    "asyncio",
+    "signal",
+    "webbrowser",
+    # Non-deterministic stdlib modules (cause false-positive drift on every edit)
+    "time",
+    "datetime",
+    "random",
+    "uuid",
+    "secrets",
+}
+
+SAFE_PURE_BUILTINS: set[str] = {
+    "abs",
+    "all",
+    "any",
+    "bool",
+    "chr",
+    "dict",
+    "divmod",
+    "enumerate",
+    "float",
+    "int",
+    "isinstance",
+    "len",
+    "list",
+    "max",
+    "min",
+    "ord",
+    "pow",
+    "range",
+    "repr",
+    "reversed",
+    "round",
+    "set",
+    "sorted",
+    "str",
+    "sum",
+    "tuple",
+    "zip",
+}
+
+SAFE_PURE_METHODS: set[str] = {
+    "startswith",
+    "endswith",
+    "lower",
+    "upper",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "split",
+    "rsplit",
+    "join",
+    "replace",
+    "find",
+    "count",
+    "isdigit",
+    "isalpha",
+    "isalnum",
+    "get",
+    "keys",
+    "values",
+    "items",
+    "copy",
+    "append",
+    "extend",
+    "format",
+}
+
+SAFE_NON_EXEC_MODULES: set[str] = {
+    "__future__",
+    "typing",
+    "dataclasses",
+    "enum",
+    "math",
+    "decimal",
+    "fractions",
+    "re",
+    "functools",
+    "itertools",
+    "collections",
 }
 
 
-def is_safe_to_auto_probe(fn: ast.FunctionDef) -> tuple[bool, str]:
-    """Return (True, 'pure') only if the function AST shows no obvious I/O or mutation side effects."""
+def _module_has_unsafe_imports_or_top_level_exec(tree: ast.Module) -> tuple[bool, str]:
+    """Fail closed if a module imports unsafe/nondeterministic libraries or runs top-level calls."""
+    for node in tree.body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in UNSAFE_MODULES or root not in SAFE_NON_EXEC_MODULES:
+                    return True, f"imports non-allowlisted module '{alias.name}'"
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                # Relative local imports may execute arbitrary code on import -> fail closed for auto-probes
+                return True, "contains relative import (cannot verify transitive import-time safety)"
+            root = (node.module or "").split(".")[0]
+            if root in UNSAFE_MODULES or root not in SAFE_NON_EXEC_MODULES:
+                return True, f"imports from non-allowlisted module '{node.module}'"
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+            continue  # Module docstring
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            # Only allow pure constant/type assignments at top level (no top-level function calls!)
+            val = node.value
+            if val is not None and any(isinstance(sub, ast.Call) for sub in ast.walk(val)):
+                return True, "contains top-level executable call"
+        else:
+            return True, f"contains top-level executable statement ({type(node).__name__})"
+    return False, "clean"
+
+
+def _is_fn_pure_transitive(
+    fn_name: str,
+    local_fns: dict[str, ast.FunctionDef],
+    visited: set[str],
+) -> tuple[bool, str]:
+    if fn_name in visited:
+        return True, "pure"
+    visited.add(fn_name)
+    fn = local_fns.get(fn_name)
+    if fn is None:
+        return False, f"unknown function '{fn_name}'"
+
     for node in ast.walk(fn):
-        if isinstance(node, (ast.Global, ast.Nonlocal)):
-            return False, "mutates global/nonlocal state"
+        if isinstance(node, (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom)):
+            return False, "uses global/nonlocal or inner import"
         if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in UNSAFE_CALL_NAMES:
-                return False, f"calls unsafe builtin/fn '{node.func.id}'"
-            if isinstance(node.func, ast.Attribute):
-                if node.func.attr in UNSAFE_CALL_NAMES:
-                    return False, f"calls unsafe method '.{node.func.attr}'"
-                if isinstance(node.func.value, ast.Name) and node.func.value.id in UNSAFE_MODULE_ROOTS:
-                    return False, f"calls unsafe module '{node.func.value.id}.{node.func.attr}'"
+            if isinstance(node.func, ast.Name):
+                callee = node.func.id
+                if callee in SAFE_PURE_BUILTINS:
+                    continue
+                if callee in local_fns:
+                    ok, reason = _is_fn_pure_transitive(callee, local_fns, visited)
+                    if not ok:
+                        return False, f"calls unsafe helper '{callee}': {reason}"
+                    continue
+                return False, f"calls non-allowlisted function '{callee}'"
+            elif isinstance(node.func, ast.Attribute):
+                if node.func.attr in SAFE_PURE_METHODS:
+                    continue
+                return False, f"calls non-allowlisted method '.{node.func.attr}'"
+            else:
+                return False, "dynamic callable invocation"
     return True, "pure"
 
 
+def is_safe_to_auto_probe(
+    fn: ast.FunctionDef,
+    module_tree: ast.Module | None = None,
+) -> tuple[bool, str]:
+    """Return (True, 'pure') ONLY if the function (and its module/helpers) is strictly pure."""
+    if module_tree is not None:
+        unsafe_mod, reason = _module_has_unsafe_imports_or_top_level_exec(module_tree)
+        if unsafe_mod:
+            return False, reason
+        local_fns = {n.name: n for n in module_tree.body if isinstance(n, ast.FunctionDef)}
+    else:
+        local_fns = {fn.name: fn}
+    return _is_fn_pure_transitive(fn.name, local_fns, set())
+
+
 def _harvest_ast_literals(fn: ast.FunctionDef) -> dict[str, list[Any]]:
-    """Collect string, int, and float constants appearing in branches/comparisons of `fn`."""
     lits: dict[str, list[Any]] = {"str": [], "int": [], "float": []}
+    doc = ast.get_docstring(fn)
     for node in ast.walk(fn):
         if isinstance(node, ast.Constant):
             val = node.value
             if isinstance(val, bool):
                 continue
             if isinstance(val, str) and len(val) <= 32 and val not in lits["str"]:
-                # Ignore docstring itself
-                if ast.get_docstring(fn) and val == ast.get_docstring(fn):
+                if doc and val == doc:
                     continue
                 lits["str"].append(val)
             elif isinstance(val, int) and val not in lits["int"]:
@@ -113,33 +226,6 @@ def _harvest_ast_literals(fn: ast.FunctionDef) -> dict[str, list[Any]]:
     return lits
 
 
-def _hypothesis_sample_for_type(type_name: str, seed_int: int) -> Any | None:
-    """Use installed `hypothesis` strategies deterministically when available."""
-    try:
-        from hypothesis import strategies as st  # type: ignore[import-not-found]
-    except Exception:  # noqa: BLE001
-        return None
-
-    rng = random.Random(seed_int)
-    strat_map = {
-        "int": st.integers(min_value=-100, max_value=10000),
-        "float": st.floats(min_value=-100.0, max_value=1000.0, allow_nan=False, allow_infinity=False),
-        "bool": st.booleans(),
-        "str": st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_-:", min_size=1, max_size=12),
-    }
-    strat = strat_map.get(type_name)
-    if strat is None:
-        return None
-    try:
-        # Hypothesis example generation seeded via random instance
-        from hypothesis.internal.conjecture.data import ConjectureData
-
-        data = ConjectureData.for_choices([rng.randint(0, 255) for _ in range(64)])
-        return data.draw(strat)
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def _candidate_values_for_arg(
     arg_name: str,
     annotation: str,
@@ -147,49 +233,45 @@ def _candidate_values_for_arg(
     seed_int: int,
 ) -> list[Any]:
     ann = annotation.strip().replace(" ", "")
-    rng = random.Random(seed_int)
     candidates: list[Any] = []
 
-    if ann == "int" or (not ann and any(k in arg_name.lower() for k in ("cents", "count", "num", "price", "id", "qty"))):
+    # Support Optional[T] / T | None by extracting inner primitive
+    include_none = False
+    if ann.startswith("Optional[") and ann.endswith("]"):
+        ann = ann[len("Optional[") : -1]
+        include_none = True
+    elif "|None" in ann or "None|" in ann:
+        ann = ann.replace("|None", "").replace("None|", "")
+        include_none = True
+
+    if ann == "int":
         candidates.extend([0, 1000, -10])
         candidates.extend(harvested["int"][:3])
-        hs = _hypothesis_sample_for_type("int", seed_int)
-        if hs is not None:
-            candidates.append(hs)
     elif ann == "float":
         candidates.extend([0.0, 10.5, -1.25])
         candidates.extend(harvested["float"][:2])
     elif ann == "bool":
         candidates.extend([True, False])
-    elif ann == "str" or (not ann and any(k in arg_name.lower() for k in ("token", "tier", "name", "key", "secret", "mode"))):
-        # Prioritize branch-hitting harvested string literals first!
+    elif ann == "str":
+        # Strictly generic + AST-harvested literals (ZERO hardcoded benchmark strings!)
         candidates.extend(harvested["str"][:4])
-        if "token" in arg_name.lower():
-            candidates.extend(["admin:unsigned", "sig:valid_secret:user1", "forged_token", ""])
-        elif "secret" in arg_name.lower():
-            candidates.extend(["valid_secret", "wrong_secret"])
-        else:
-            candidates.extend(["standard", "default", ""])
-        hs = _hypothesis_sample_for_type("str", seed_int)
-        if hs is not None:
-            candidates.append(hs)
+        candidates.extend(["", "sample", "test_1"])
     elif ann.startswith("list[int]"):
         candidates.extend([[], [10, 20]])
     elif ann.startswith("list[str]"):
         candidates.extend([[], ["a", "b"]])
     elif ann.startswith("dict"):
-        candidates.extend([{}, {"key": "value"}])
+        candidates.extend([{}, {"k": "v"}])
     else:
-        # Unsupported complex object/dataclass parameter -> cannot safely synthesize primitive probe
         return []
 
-    # Deduplicate preserving order
+    if include_none:
+        candidates.append(None)
+
     deduped: list[Any] = []
     for v in candidates:
         if not any(type(v) is type(x) and v == x for x in deduped):
             deduped.append(v)
-    if not deduped:
-        deduped.append(rng.randint(1, 100))
     return deduped
 
 
@@ -197,7 +279,7 @@ def synthesize_probes_for_file(
     file_path: str | Path,
     max_probes_per_fn: int = 5,
 ) -> dict[str, list[str]]:
-    """Synthesize deterministic, branch-covering call expressions for pure undocumented Python functions."""
+    """Synthesize deterministic literal call probes for strictly pure undocumented Python functions."""
     path = Path(file_path).resolve()
     if not path.exists() or path.suffix != ".py":
         return {}
@@ -206,15 +288,18 @@ def synthesize_probes_for_file(
     except SyntaxError:
         return {}
 
+    unsafe_mod, _reason = _module_has_unsafe_imports_or_top_level_exec(tree)
+    if unsafe_mod:
+        return {}
+
     out: dict[str, list[str]] = {}
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
             continue
-        safe, _reason = is_safe_to_auto_probe(node)
+        safe, _reason = is_safe_to_auto_probe(node, module_tree=tree)
         if not safe:
             continue
 
-        # Skip functions requiring *args / **kwargs or zero args with unknown side effects
         pos_args = node.args.posonlyargs + node.args.args
         if not pos_args or node.args.kwonlyargs:
             continue
@@ -235,25 +320,13 @@ def synthesize_probes_for_file(
         if not can_synthesize:
             continue
 
-        # Build up to `max_probes_per_fn` diverse tuples covering harvested literals & boundaries
         exprs: list[str] = []
         max_len = max(len(p) for p in arg_pools)
         for i in range(min(max_probes_per_fn, max(max_len, 3))):
             vals = [pool[i % len(pool)] for pool in arg_pools]
-            arg_str = ", ".join(repr(v) for v in vals)
-            expr = f"{node.name}({arg_str})"
+            expr = f"{node.name}({', '.join(repr(v) for v in vals)})"
             if expr not in exprs:
                 exprs.append(expr)
-
-        # Also explicitly add a combination pairing each harvested literal on arg 0 with arg 1..N defaults
-        if arg_pools and len(exprs) < max_probes_per_fn:
-            for v0 in arg_pools[0]:
-                vals = [v0] + [pool[0] for pool in arg_pools[1:]]
-                expr = f"{node.name}({', '.join(repr(v) for v in vals)})"
-                if expr not in exprs:
-                    exprs.append(expr)
-                if len(exprs) >= max_probes_per_fn:
-                    break
 
         if exprs:
             out[node.name] = exprs[:max_probes_per_fn]

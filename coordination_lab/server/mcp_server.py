@@ -146,6 +146,10 @@ class SCAPMCPServer:
         self.ws.close()
 
     def dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        # Enforce optional agent session authentication whenever registered
+        if "agent_id" in args:
+            self.ws.state.verify_agent_session(args["agent_id"], args.get("session_token"))
+
         if name == "scap_create_contract":
             existing = self.ws.state.get_contract(args["contract_id"])
             if existing is not None:

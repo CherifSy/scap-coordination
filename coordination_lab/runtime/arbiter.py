@@ -86,24 +86,33 @@ class IsolatedEvidencePacket:
 
 
 def default_evidence_based_arbiter(packet: dict[str, Any]) -> ArbiterRuling:
-    """Default isolated Tier-B referee: settles conflicts strictly by verified evidence integrity."""
+    """Isolated Tier-B referee: runtime-executed receipts ALWAYS outrank self-reported claims.
+
+    Deduplicates identical `(command, hash)` pairs so spamming duplicate receipts cannot game rulings.
+    """
     challenger_ev = packet.get("challenger_evidence", [])
     target_ev = packet.get("target_evidence", [])
 
-    def _valid_count(items: list[dict[str, Any]]) -> int:
-        valid = 0
+    def _score_evidence(items: list[dict[str, Any]]) -> tuple[int, int]:
+        runtime_seen: set[tuple[str, str]] = set()
+        self_seen: set[tuple[str, str]] = set()
         for item in items:
             cmd = item.get("evidence_command", "")
             out = item.get("evidence_output", "")
             h = item.get("evidence_hash", "")
-            if cmd and out and h == compute_evidence_hash(cmd, out):
-                valid += 1
-        return valid
+            if not (cmd and out and h == compute_evidence_hash(cmd, out)):
+                continue
+            key = (cmd, h)
+            if item.get("verified_by_runtime"):
+                runtime_seen.add(key)
+            else:
+                self_seen.add(key)
+        return len(runtime_seen), len(self_seen)
 
-    c_valid = _valid_count(challenger_ev)
-    t_valid = _valid_count(target_ev)
+    c_rt, c_self = _score_evidence(challenger_ev)
+    t_rt, t_self = _score_evidence(target_ev)
 
-    if c_valid == 0 and t_valid == 0:
+    if (c_rt + c_self) == 0 and (t_rt + t_self) == 0:
         return ArbiterRuling(
             tier="tier_b_isolated",
             decision=RulingDecision.NEEDS_EVIDENCE,
@@ -111,26 +120,45 @@ def default_evidence_based_arbiter(packet: dict[str, Any]) -> ArbiterRuling:
             winning_spec=None,
             isolated_context_verified=True,
         )
-    if c_valid > t_valid:
-        return ArbiterRuling(
-            tier="tier_b_isolated",
-            decision=RulingDecision.APPROVED,
-            reason=f"Challenger holds stronger verified evidence ({c_valid} vs {t_valid}).",
-            winning_spec=packet["challenger_spec"],
-            isolated_context_verified=True,
-        )
-    if t_valid > c_valid:
+
+    # Runtime-executed receipts strictly dominate self-reported text (prevents fake-receipt spam)
+    if c_rt != t_rt:
+        if c_rt > t_rt:
+            return ArbiterRuling(
+                tier="tier_b_isolated",
+                decision=RulingDecision.APPROVED,
+                reason=f"Challenger holds runtime-executed evidence ({c_rt} vs {t_rt} runtime receipts).",
+                winning_spec=packet["challenger_spec"],
+                isolated_context_verified=True,
+            )
         return ArbiterRuling(
             tier="tier_b_isolated",
             decision=RulingDecision.REJECTED,
-            reason=f"Target holds stronger verified evidence ({t_valid} vs {c_valid}).",
+            reason=f"Target holds runtime-executed evidence ({t_rt} vs {c_rt} runtime receipts).",
+            winning_spec=packet["target_spec"],
+            isolated_context_verified=True,
+        )
+
+    if c_self > t_self:
+        return ArbiterRuling(
+            tier="tier_b_isolated",
+            decision=RulingDecision.APPROVED,
+            reason=f"Challenger holds stronger unique evidence ({c_self} vs {t_self}).",
+            winning_spec=packet["challenger_spec"],
+            isolated_context_verified=True,
+        )
+    if t_self > c_self:
+        return ArbiterRuling(
+            tier="tier_b_isolated",
+            decision=RulingDecision.REJECTED,
+            reason=f"Target holds stronger unique evidence ({t_self} vs {c_self}).",
             winning_spec=packet["target_spec"],
             isolated_context_verified=True,
         )
     return ArbiterRuling(
         tier="tier_b_isolated",
         decision=RulingDecision.NEEDS_EVIDENCE,
-        reason=f"Tied verified evidence count ({c_valid} vs {t_valid}); deterministic disambiguating test required.",
+        reason=f"Tied evidence (runtime={c_rt}, self={c_self}); deterministic test required.",
         winning_spec=None,
         isolated_context_verified=True,
     )
