@@ -8,10 +8,12 @@ import subprocess
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 
 from coordination_lab.middleware.worktree import WorktreeCoordinator
 from coordination_lab.real_tasks.pricing_service_template import create_pricing_service_workspace
+from coordination_lab.runtime import LeaseMode, SCAPWorkspace
 from coordination_lab.web_ui import create_scap_ui_server, seed_live_demo_db
 
 
@@ -126,6 +128,127 @@ def calculate_discount(price_cents: int, tier: str) -> int:
                     self.assertTrue(
                         any("SILENT_BEHAVIORAL_DRIFT" in e["reason"] for e in data["invalidation_events"])
                     )
+                    self.assertIn("checkout", data["blocked_agents"])
+
+                # Search & changed-only filter
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/status?q=calculate_discount&only_changed=1", timeout=5.0
+                ) as resp:
+                    filtered = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(len(filtered["contracts"]), 1)
+                    self.assertIn("calculate_discount", filtered["contracts"][0]["contract_id"])
+
+                # Acquire a lock so we can test 1-click Release Lock
+                with SCAPWorkspace(db_path=db) as ws:
+                    ws.protocol.claim_lease("pricing", "file:pricing_service/pricing.py", LeaseMode.EXCLUSIVE, ttl_seconds=60)
+
+                # CSRF gate: POST without token must be rejected with 403
+                bad_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/action",
+                    data=json.dumps({"action": "ack_agent", "agent_id": "checkout"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(bad_req, timeout=5.0)
+                self.assertEqual(ctx.exception.code, 403)
+                ctx.exception.close()
+
+                # Valid CSRF token: ack_agent unblocks checkout
+                tok = srv.csrf_token  # type: ignore[attr-defined]
+                ack_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/action",
+                    data=json.dumps({"action": "ack_agent", "agent_id": "checkout"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-SCAP-Token": tok},
+                    method="POST",
+                )
+                with urllib.request.urlopen(ack_req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    ack_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(ack_data["ok"])
+
+                # Valid CSRF token: release_lease clears lock
+                rel_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/action",
+                    data=json.dumps(
+                        {
+                            "action": "release_lease",
+                            "agent_id": "pricing",
+                            "resource_key": "file:pricing_service/pricing.py",
+                        }
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-SCAP-Token": tok},
+                    method="POST",
+                )
+                with urllib.request.urlopen(rel_req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(json.loads(resp.read().decode("utf-8"))["ok"])
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5.0) as resp:
+                    after = json.loads(resp.read().decode("utf-8"))
+                    self.assertNotIn("checkout", after["blocked_agents"])
+                    self.assertEqual(len(after["active_leases"]), 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(timeout=3.0)
+
+    def test_scap_ui_branch_compare_detects_overlap_and_blocks_arg_injection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "shared.py").write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "init", "-b", "main")
+            _git(repo, "config", "user.name", "Test Bot")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "add", "shared.py")
+            _git(repo, "commit", "-m", "base")
+
+            _git(repo, "checkout", "-b", "branch-a")
+            (repo / "shared.py").write_text("x = 2\n", encoding="utf-8")
+            _git(repo, "add", "shared.py")
+            _git(repo, "commit", "-m", "a edit")
+
+            _git(repo, "checkout", "main")
+            _git(repo, "checkout", "-b", "branch-b")
+            (repo / "shared.py").write_text("x = 3\n", encoding="utf-8")
+            _git(repo, "add", "shared.py")
+            _git(repo, "commit", "-m", "b edit")
+
+            db = root / "state.db"
+            with SCAPWorkspace(db_path=db):
+                pass
+
+            srv = create_scap_ui_server(db, host="127.0.0.1", port=0, repo_root=repo)
+            port = srv.server_address[1]
+            tok = srv.csrf_token  # type: ignore[attr-defined]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                cmp_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/compare-branches",
+                    data=json.dumps({"branch_a": "branch-a", "branch_b": "branch-b"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-SCAP-Token": tok},
+                    method="POST",
+                )
+                with urllib.request.urlopen(cmp_req, timeout=5.0) as resp:
+                    self.assertEqual(resp.status, 200)
+                    res = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(res["overlapping_files"], ["shared.py"])
+                    self.assertFalse(res["git_text_conflict_free"])
+
+                # Reject unknown/injected branch names
+                inj_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/compare-branches",
+                    data=json.dumps({"branch_a": "--help", "branch_b": "branch-b"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-SCAP-Token": tok},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(inj_req, timeout=5.0)
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
             finally:
                 srv.shutdown()
                 srv.server_close()
