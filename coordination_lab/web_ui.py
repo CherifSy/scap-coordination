@@ -37,6 +37,11 @@ def build_ui_payload(db_path: str | Path) -> dict[str, Any]:
             r["name"]
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
+        contracts_total = (
+            int(conn.execute("SELECT COUNT(*) FROM contracts").fetchone()[0])
+            if "contracts" in tables
+            else 0
+        )
         contracts = (
             [
                 {
@@ -48,7 +53,9 @@ def build_ui_payload(db_path: str | Path) -> dict[str, Any]:
                     "status": r["status"],
                     "updated_at": r["updated_at"],
                 }
-                for r in conn.execute("SELECT * FROM contracts ORDER BY contract_id").fetchall()
+                for r in conn.execute(
+                    "SELECT * FROM contracts ORDER BY version DESC, updated_at DESC, contract_id ASC LIMIT 150"
+                ).fetchall()
             ]
             if "contracts" in tables
             else []
@@ -120,6 +127,7 @@ def build_ui_payload(db_path: str | Path) -> dict[str, Any]:
     return {
         "db_path": str(path),
         "contracts": contracts,
+        "contracts_total": contracts_total,
         "active_leases": leases,
         "invalidation_events": events,
         "verified_facts": facts,
@@ -382,7 +390,7 @@ DASHBOARD_HTML = """<!doctype html>
         const res = await fetch('/api/status');
         const data = await res.json();
         document.getElementById('db-path').textContent = 'DB: ' + (data.db_path || '');
-        document.getElementById('k-contracts').textContent = (data.contracts || []).length;
+        document.getElementById('k-contracts').textContent = (data.contracts_total ?? (data.contracts || []).length);
         document.getElementById('k-leases').textContent = (data.active_leases || []).length;
         document.getElementById('k-alerts').textContent = (data.invalidation_events || []).length;
         document.getElementById('k-branches').textContent = (data.worktrees || []).length;

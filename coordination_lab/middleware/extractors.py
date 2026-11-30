@@ -65,11 +65,11 @@ def _normalize_rel(path: Path, workspace_root: Path) -> str:
 
 def _resolve_ts_import(importer: Path, rel_spec: str) -> Path | None:
     base = (importer.parent / rel_spec).resolve()
-    for ext in ("", ".ts", ".tsx", ".js", ".jsx"):
+    for ext in ("", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
         cand = Path(str(base) + ext)
         if cand.is_file():
             return cand
-    for idx in ("index.ts", "index.tsx", "index.js"):
+    for idx in ("index.ts", "index.tsx", "index.js", "index.mjs", "index.cjs"):
         cand = base / idx
         if cand.is_file():
             return cand
@@ -83,7 +83,7 @@ def analyze_typescript_file(file_path: str | Path, workspace_root: str | Path) -
     if not path.exists():
         return FileContractAnalysis(rel_path=rel, exports=(), dependencies=())
 
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8", errors="replace")
     exports: list[SymbolSignature] = []
     deps: list[DependencyEdge] = []
 
@@ -120,8 +120,8 @@ def analyze_typescript_file(file_path: str | Path, workspace_root: str | Path) -
 
     for m in TS_FUNC_RE.finditer(text):
         name = m.group(1)
-        params = [p.strip() for p in m.group(2).split(",") if p.strip()]
-        ret = (m.group(3) or "").strip()
+        params = [" ".join(p.split()) for p in m.group(2).split(",") if p.strip()]
+        ret = " ".join((m.group(3) or "").split())
         exports.append(
             SymbolSignature(
                 contract_id=make_symbol_contract_id(rel, name),
@@ -134,8 +134,8 @@ def analyze_typescript_file(file_path: str | Path, workspace_root: str | Path) -
 
     for m in TS_ARROW_EXPORT_RE.finditer(text):
         name = m.group(1)
-        params = [p.strip() for p in m.group(2).split(",") if p.strip()]
-        ret = (m.group(3) or "").strip()
+        params = [" ".join(p.split()) for p in m.group(2).split(",") if p.strip()]
+        ret = " ".join((m.group(3) or "").split())
         exports.append(
             SymbolSignature(
                 contract_id=make_symbol_contract_id(rel, name),
@@ -286,7 +286,8 @@ def analyze_terraform_file(file_path: str | Path, workspace_root: str | Path) ->
     return FileContractAnalysis(rel_path=rel, exports=tuple(exports), dependencies=tuple(deps))
 
 
-SUPPORTED_EXTENSIONS = {".py", ".ts", ".tsx", ".js", ".jsx", ".json", ".tf"}
+JS_TS_EXTENSIONS = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+SUPPORTED_EXTENSIONS = {".py", *JS_TS_EXTENSIONS, ".json", ".tf"}
 
 
 def analyze_source_file(file_path: str | Path, workspace_root: str | Path) -> FileContractAnalysis:
@@ -294,7 +295,7 @@ def analyze_source_file(file_path: str | Path, workspace_root: str | Path) -> Fi
     p = Path(file_path)
     if p.suffix == ".py":
         return analyze_python_file(p, workspace_root)
-    if p.suffix in {".ts", ".tsx", ".js", ".jsx"}:
+    if p.suffix in JS_TS_EXTENSIONS:
         return analyze_typescript_file(p, workspace_root)
     if p.suffix == ".tf":
         return analyze_terraform_file(p, workspace_root)
@@ -313,6 +314,6 @@ def scan_multi_language_workspace(workspace_root: str | Path) -> list[FileContra
         rel_parts = path.relative_to(root).parts
         if any(part.startswith(".") or part in {"__pycache__", "node_modules", ".terraform", "venv", ".venv"} for part in rel_parts):
             continue
-        if path.suffix in {".py", ".ts", ".tsx", ".js", ".jsx", ".tf"} or path.name.endswith(".schema.json"):
+        if path.suffix in {".py", *JS_TS_EXTENSIONS, ".tf"} or path.name.endswith(".schema.json"):
             out.append(analyze_source_file(path, root))
     return out

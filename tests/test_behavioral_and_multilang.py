@@ -143,6 +143,41 @@ def calculate_discount(price_cents: int, tier: str) -> int:
                 self.assertIn("frontend_cart", res.invalidations[0]["affected_agents"])
                 self.assertEqual(mw.pre_complete("frontend_cart").decision, "block")
 
+    def test_esm_mjs_and_cjs_extraction_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "packages").mkdir()
+            (ws / "packages" / "sql.mjs").write_text(
+                "export function analyzeSql(sql) {\n  return { ok: true };\n}\n",
+                encoding="utf-8",
+            )
+            (ws / "packages" / "cli.mjs").write_text(
+                "import { analyzeSql } from './sql.mjs';\n\nexport async function runCli(input) {\n  return analyzeSql(input);\n}\n",
+                encoding="utf-8",
+            )
+
+            cli_a = analyze_source_file(ws / "packages" / "cli.mjs", ws)
+            self.assertIn("sym:packages/sql.mjs::analyzeSql", [d.target_contract_id for d in cli_a.dependencies])
+            self.assertEqual(cli_a.exports[0].contract_id, "sym:packages/cli.mjs::runCli")
+
+            with SCAPMiddleware(ws / ".scap" / "state.db", ws, enable_behavioral_probes=False) as mw:
+                seeded = mw.bootstrap_workspace()
+                seeded_ids = {c["contract_id"] for c in seeded}
+                self.assertIn("sym:packages/sql.mjs::analyzeSql", seeded_ids)
+                self.assertIn("sym:packages/cli.mjs::runCli", seeded_ids)
+
+                mw.pre_edit("cli_agent", "packages/cli.mjs")
+                mw.post_edit("cli_agent", "packages/cli.mjs")
+
+                res = mw.guarded_write_file(
+                    "sql_agent",
+                    "packages/sql.mjs",
+                    "export function analyzeSql(sql, opts) {\n  return { ok: true, opts };\n}\n",
+                )
+                self.assertEqual(len(res.invalidations), 1)
+                self.assertIn("cli_agent", res.invalidations[0]["affected_agents"])
+                self.assertEqual(mw.pre_complete("cli_agent").decision, "block")
+
     def test_hook_config_generators(self) -> None:
         claude_cfg = generate_claude_hooks_config("/tmp/state.db", "/tmp/repo")
         self.assertIn("PreToolUse", claude_cfg["hooks"])
