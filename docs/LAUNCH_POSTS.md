@@ -1,38 +1,39 @@
 # Ready-to-Use Launch Posts for `scap-coordination`
 
-All posts below stick strictly to verified results from the repo and include honest limits (no hype).
+All posts below stick strictly to verified results from the repo — including our official Stanford/SAP **CooperBench** evaluation ([`COOPERBENCH_EVAL_REPORT.md`](COOPERBENCH_EVAL_REPORT.md)) — and include honest limits (no hype).
 
 ---
 
 ## 1. X / Twitter Thread
 
 **Post 1 (Hook):**
-Most "multi-agent coding systems" aren't coordinating. They're just running parallel agents with a group chat.
+Most "multi-agent coding tools" just give parallel agents a group chat.
 
-Harvard & Anthropic just showed AI teams act *less safely* than 1 agent alone — and group chats + smarter models don't fix it.
+Stanford & SAP Labs' **CooperBench** proved why that fails: 2 AI agents working together perform ~30% worse than 1 agent alone.
 
-So I built an open-source fix: `scap-coordination` (MCP + automatic hooks).
+So I tested my open-source guardrail (`scap-coordination`) head-to-head on CooperBench's official Python discriminator tasks:
+- Clean Git merges: **67% → 100%**
+- Official combined pass rate: **33% → 67% (2x)**
 
-**Post 2 (The $2 vs $8 bug):**
-File locks and type checkers (`mypy`, `tsc`) miss the scariest multi-agent bug: **Silent Behavioral Drift**.
+**Post 2 (Real live catch on `pallets/click`):**
+On official CooperBench `pallets/click` task2800 (`feature1` + `feature7`):
+- **Without SCAP:** BOTH agents passed CooperBench's tests solo — then crashed with a merge conflict in `shell_completion.py`. Combined score: **FAIL**.
+- **With SCAP:** SCAP locked `shell_completion.py`, bumped `Context` (`v1 -> v2`), and **blocked `feature1` at finish**.
+- `feature1` inspected `feature7`, refactored to `ExitStack`, and merged cleanly: **86/86 official tests PASS**.
 
-Example we ran live with 3 parallel agents:
-- `calculate_discount(price_cents: int, tier: str) -> int` kept the exact same signature.
-- Agent A flipped it from returning the discount (`200`) to returning the final price (`800`).
-- Agent B still subtracted it (`1000 - 800 = 200`).
-- Every local test passed. Customers got billed **$2.00 instead of $8.00**.
-
-**Post 3 (How SCAP catches it):**
-SCAP replaces agent group chats with a shared SQLite WAL truth store + automatic hooks:
-- Tracks Python AST, TypeScript, JSON Schema & Terraform dependencies across multiple hops
-- Runs pinned behavioral probes (even auto-synthesizing safe pure probes on functions with ZERO docstrings!)
-- Blocks dependent agents from finishing with the exact diff (`200 -> 800`)
-- Settles agent disagreements using a context-isolated referee (hashes of real test outputs only — zero persuasive chat)
+**Post 3 (Beyond merge conflicts — Silent Behavioral Drift):**
+SCAP also catches bugs even when Git merges cleanly and `mypy`/`tsc` stay green:
+- Same function signature (`calculate_discount(price_cents: int, tier: str) -> int`)
+- Agent A flipped it from returning the discount (`200`) to returning the final price (`800`)
+- Agent B still subtracted it -> customers silently billed **$2.00 instead of $8.00**
+- SCAP's optional isolated behavioral probes + cross-branch merge gates catch the output flip mid-flight (`200 -> 800`).
 
 **Post 4 (Honest limits + link):**
-Honest catch: don't use SCAP on simple independent tasks (plain parallel is faster & cheaper there). Use it when concurrent agents share mutable contracts, billing rules, auth logic, or Terraform modules.
+Honest boundaries (no cherry-picking):
+- On CooperBench Pair 3 (`pallets/jinja` task1621), both arms merged cleanly and BOTH missed the same single-agent spec edge case. SCAP fixes **coordination & drift failures**, not single-agent spec bugs.
+- On simple independent tasks, skip SCAP — plain parallel is faster.
 
-Zero core dependencies. One-command demo (`scap-demo`):
+Zero external dependencies (Python + SQLite). Interactive localhost control panel + MCP + Claude Code hooks:
 https://github.com/CherifSy/scap-coordination
 
 ---
@@ -40,45 +41,43 @@ https://github.com/CherifSy/scap-coordination
 ## 2. Hacker News (`Show HN`)
 
 **Title:**
-`Show HN: SCAP – Drop-in MCP/hook guardrails that catch silent behavioral drift across AI coding agents`
+`Show HN: SCAP – Zero-dependency MCP/hook guardrails for AI coding agents (CooperBench eval)`
 
 **Body:**
 Hi HN,
 
-I built `scap-coordination` (https://github.com/CherifSy/scap-coordination), a zero-dependency Python MCP server and automatic PreToolUse/PostToolUse/Stop hook layer for multi-agent coding teams.
+I built `scap-coordination` (https://github.com/CherifSy/scap-coordination), a zero-dependency Python MCP server, automatic PreToolUse/PostToolUse/Stop hook layer, Git worktree merge gate, and localhost control panel for teams running multiple AI coding agents concurrently.
 
-The problem I kept hitting with parallel coding agents isn't just file collisions (which git worktrees and file leases mostly solve). It's **same-signature silent behavioral drift** and **diffusion of responsibility** (recently highlighted in the Harvard/Anthropic *"Aligning AI Teams"* preprint):
+The problem: Stanford/SAP's **CooperBench** (`arXiv:2601.13295`) and Harvard/Anthropic's *"Aligning AI Teams"* both show that parallel coding agents degrade when editing coupled code — and adding group chat doesn't fix it.
 
-1. Agent A changes `calculate_discount(price_cents: int, tier: str) -> int` from returning a discount amount (`200`) to returning the final discounted price (`800`). Same function name, same args, same types.
-2. Agent B (running concurrently) builds `subtotal - calculate_discount(...)`.
-3. Every agent's own unit test and type checker passes, while customers silently get billed `$2.00` instead of `$8.00`.
+I ran a reproducible head-to-head A/B evaluation across all 3 official pure-Python discriminator pairs in CooperBench's `subsets/flash_10.json` (`pallets/click` task2800, `pallets/jinja` task1559, `pallets/jinja` task1621 — 12 real independent agent runs, graded strictly with CooperBench's unmodified `tests.patch`; full report in `docs/COOPERBENCH_EVAL_REPORT.md`):
 
-How SCAP handles this without forcing agents to chat in prose:
-- **SQLite WAL StateGraph:** Versioned contracts with optimistic CAS, exclusive/read leases, and deterministic invalidation events.
-- **Multi-language transitive tracking:** Parses Python AST, TypeScript/JS, JSON Schema, and Terraform `.tf` modules, auto-subscribing downstream agents across import hops.
-- **Executable behavioral probes:** Auto-discovers docstring probes or synthesizes pinned branch-covering probes for pure undocumented Python functions (with an AST filter refusing to touch I/O/network/filesystem code). Any output flip triggers `SILENT_BEHAVIORAL_DRIFT` and blocks downstream agents at `pre-complete` with the exact `(input -> old vs new output)` diff.
-- **Context-isolated Tier-B Arbiter:** When agents disagree (e.g., an adversarial/misguided agent bypassing signature verification on `admin` tokens), the referee only sees SHA-256 hashed command evidence — never worker chat.
-- **DPO data export:** Conflict recoveries export directly to `(chosen, rejected)` JSONL pairs for fine-tuning.
+- **Clean Git Merge Rate:** 2/3 (66.7%) unprotected -> **3/3 (100%)** with SCAP
+- **Official Combined Pass Rate:** 1/3 (33.3%) unprotected -> **2/3 (66.7%)** with SCAP
+- On `pallets/click` task2800, both unprotected agents passed solo tests yet failed at merge in `shell_completion.py`. Under SCAP, a file lease serialized the concurrent edit and `pre-complete` blocked `feature1` when `Context` bumped `v1 -> v2`, prompting `feature1` to refactor to `contextlib.ExitStack` for a 0-conflict merge (**41/41 + 45/45 official tests passing**).
+- **Honest miss:** On `pallets/jinja` task1621, both arms merged cleanly (SCAP prevented concurrent write races via lease), and both missed the exact same single-agent spec edge case (`test_priority_invalid_tuple_ignored`). SCAP solves multi-agent coordination/drift failures, not single-agent spec bugs.
 
-Honest failure boundaries from our benchmark (`CoupledBench-Mini`):
-- On embarrassingly parallel tasks with frozen contracts, plain parallel fan-out beats SCAP (SCAP adds ~29% token overhead for zero gain).
-- On small sequential searches, a single agent beats every multi-agent setup.
-- SCAP only pays off when concurrent agents touch coupled interfaces, invariants, or Terraform/API contracts.
+How it works (zero cloud, pure Python 3.10+ + SQLite WAL):
+- **SQLite WAL StateGraph (`BEGIN IMMEDIATE` + CAS):** Versioned symbol contracts, exclusive/read leases, and deterministic invalidation events.
+- **Multi-language extractors:** Python AST, TypeScript/JS/ESM (`.ts/.tsx/.js/.jsx/.mjs/.cjs`), JSON Schema, and Terraform `.tf` modules.
+- **Opt-in isolated behavioral probes:** Catches same-signature silent behavioral drift (e.g., `200 -> 800` return flip) in a secret-stripped `python -I` subprocess with a double-run determinism guard.
+- **Localhost interactive control panel (`scap-ui`):** Multi-repo switcher, instant SQLite rule search, read-only `git merge-tree` branch overlap checker, and 1-click unblock/release controls (CSRF-protected, `127.0.0.1` only).
 
-Try the 1-command demo (`pip install -e ".[dev]" && scap-demo`). Would love critical feedback on where the AST/probe approach breaks on larger repos.
+Try the 1-command demo (`pip install -e ".[dev]" && scap-demo`) or launch the visual demo (`scap-ui --demo`). Would love candid critique on where static contract tracking breaks on real monorepos.
 
 ---
 
 ## 3. LinkedIn Post
 
-Everyone is excited about spinning up 5–10 AI coding agents at once — until merge day, when every agent's local tests are green and the integrated app is silently broken.
+Everyone is spinning up multiple AI coding agents in parallel right now — Claude Code, Codex, Gemini — until merge day, when every agent's local tests are green and the combined codebase breaks.
 
-A new Harvard & Anthropic paper (*"Aligning AI Teams"*) just confirmed why: AI teams act less safely than a single agent alone because of diffusion of responsibility — and neither smarter models nor group chats fix it. What works is a shared, strict rulebook and an independent safety referee.
+Stanford & SAP Labs' **CooperBench** just quantified this "Curse of Coordination": two AI coding agents working together perform ~30% worse than one agent working alone.
 
-I just open-sourced **SCAP Coordination** (`scap-coordination`), a drop-in MCP server and automatic hook layer built around that exact architecture:
-- Tracks shared contracts across **Python, TypeScript, JSON Schema, and Terraform**
-- Catches **same-signature Silent Behavioral Drift** mid-flight using isolated behavioral probes (stopping a live `$2.00` vs `$8.00` billing bug that every type checker missed)
-- Blocks unverified security regressions using a context-isolated evidence referee
-- Runs locally on Python + SQLite with zero external dependencies
+I built an open-source, zero-cloud fix (**SCAP Coordination**) and tested it head-to-head on CooperBench's official Python discriminator tasks (`pallets/click` and `pallets/jinja`, 12 real agent runs graded by CooperBench's own official test patches):
+- **Clean merge rate:** 66.7% → **100%**
+- **Official combined pass rate:** 33.3% → **66.7% (2x)**
+- On `pallets/click`, both unprotected agents passed alone and still hit a merge conflict; with SCAP, an automatic contract-change block prompted the agent to refactor to `ExitStack` and pass **86/86 official tests** with zero conflicts.
 
-Repo + 1-command demo: https://github.com/CherifSy/scap-coordination
+Runs 100% locally on Python + SQLite with MCP, Claude Code hooks, Git worktree merge gates, and a localhost control panel — supporting Python, TypeScript/ESM, JSON Schema, and Terraform.
+
+Full CooperBench report + repo: https://github.com/CherifSy/scap-coordination
