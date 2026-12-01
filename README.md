@@ -27,9 +27,10 @@ Suppose 3 parallel coding agents work on a billing service (`pricing.py`, `check
 
 ## What SCAP Gives Your Agent Team
 
-- **Shared Live Truth Store (SQLite WAL):** Versioned contracts with atomic Compare-And-Swap (CAS) and exclusive/read resource leases — no external database needed.
-- **Zero-Ceremony Multi-Language Tracking:** Automatically parses **Python AST, TypeScript/JS, JSON Schema, and Terraform `.tf`** modules and traces cross-file dependencies across multiple hops.
-- **Same-Signature Behavioral Probes:** Catches silent logic flips on both documented and undocumented pure Python functions (with a built-in AST safety filter that refuses to auto-probe I/O, disk, network, or subprocess code).
+- **Shared Live Truth Store (SQLite WAL):** Versioned contracts with `BEGIN IMMEDIATE` transactions, atomic Compare-And-Swap (CAS), and exclusive/read resource leases — no external database needed.
+- **Zero-Ceremony Multi-Language Tracking:** Automatically parses **Python AST, TypeScript/JavaScript/ESM (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`), JSON Schema, and Terraform `.tf`** modules and traces cross-file dependencies across multiple hops.
+- **Interactive Localhost Control Panel (`scap-ui`):** Multi-repo switcher, instant SQLite rule search, read-only `git merge-tree` branch overlap checker, and CSRF-protected 1-click Unblock / Release Lock controls (bound strictly to `127.0.0.1`).
+- **Opt-In Isolated Behavioral Probes:** Static read-only by default; when opted in, catches same-signature silent logic flips in a secret-stripped `python -I` subprocess with a double-run determinism guard and whole-module AST purity filter.
 - **Evidence-Hashed Facts & Context-Isolated Referee:** Rejects unverified prose claims, shares dead ends so agents don't repeat failed work, and settles disputes strictly on hashed test outputs (blocking persuasive wrong teammates).
 - **Built-In Layer-2 Training Pipeline:** Records every conflict and recovery as `(chosen, rejected)` DPO preference pairs (`dpo_pairs.jsonl`) + ships a ready-to-run LoRA/DPO training script (`coordination_lab/training/train_dpo.py`).
 
@@ -109,6 +110,16 @@ flowchart TD
 
 ## Verified Empirical Results
 
+### External Third-Party Benchmark: Official Stanford/SAP CooperBench (`flash_10` Pure-Python Discriminators)
+Evaluated across all 3 official pure-Python discriminator pairs in `cooperbench/CooperBench` (`subsets/flash_10.json`, 12 real independent agent runs, graded strictly with unmodified official `tests.patch` — full traces in [docs/COOPERBENCH_EVAL_REPORT.md](docs/COOPERBENCH_EVAL_REPORT.md)):
+
+| Official CooperBench Pair | Baseline (Unprotected Parallel) | SCAP-Coordinated | What Happened |
+| :--- | :---: | :---: | :--- |
+| **`pallets/click` `task2800`** (`feature1 + feature7`) | **FAIL** (merge conflict in `shell_completion.py`; both passed solo) | **PASS** (**41/41** + **45/45** official tests, 0 conflicts) | SCAP lease serialized edit + `pre-complete` blocked `feature1` on `Context v1->v2`, prompting `ExitStack` refactor. |
+| **`pallets/jinja` `task1559`** (`feature4 + feature8`) | **PASS** (`61/61` + `55/55`) | **PASS** (`61/61` + `55/55`) | Non-overlapping classes in `ext.py`; zero SCAP false alarms or regressions. |
+| **`pallets/jinja` `task1621`** (`feature4 + feature5`) | **FAIL** (clean merge; F4 missed 1 edge-case test) | **FAIL** (clean merge; SCAP serialized edit; F4 missed same 1 edge-case test) | Honest boundary: SCAP fixes multi-agent conflicts, not single-agent spec edge cases. |
+| **Summary (3 pairs / 12 runs)** | **66.7% clean merges · 33.3% combined pass** | **100.0% clean merges · 66.7% combined pass (2x)** | Reproducible via `coordination_lab/benchmarks/cooperbench_eval.py`. |
+
 ### Live Real-Agent Experiments (Hidden `pytest` Integration Graders)
 
 | Real-Codebase Experiment | Setup | Hidden `pytest` Result | What Happened |
@@ -137,6 +148,7 @@ flowchart TD
 ---
 
 ## Docs & Guides
+- **Official CooperBench Evaluation Report:** [docs/COOPERBENCH_EVAL_REPORT.md](docs/COOPERBENCH_EVAL_REPORT.md)
 - **Launch & Demo Notes:** [docs/LAUNCH_POSTS.md](docs/LAUNCH_POSTS.md)
 - **Layer-2 Open-Model Fine-Tuning (LoRA/DPO):** [docs/LAYER2_TRAINING_GUIDE.md](docs/LAYER2_TRAINING_GUIDE.md)
 - **Layer-3 Shared KV-Cache Pool Blueprint:** [docs/deep_layer3_kv_architecture.md](docs/deep_layer3_kv_architecture.md)
