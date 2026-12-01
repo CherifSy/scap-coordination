@@ -342,7 +342,7 @@ def build_ui_payload(
     }
 
 
-DASHBOARD_HTML_TEMPLATE = """<!doctype html>
+DASHBOARD_HTML_TEMPLATE = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />

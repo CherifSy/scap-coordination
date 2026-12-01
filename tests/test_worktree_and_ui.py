@@ -119,6 +119,15 @@ def calculate_discount(price_cents: int, tier: str) -> int:
                     self.assertEqual(resp.status, 200)
                     html = resp.read().decode("utf-8")
                     self.assertIn("SCAP Live Agent Coordination Monitor", html)
+                    # Regression check: verify inline <script> has valid JavaScript syntax (catches raw-string \n bugs!)
+                    import re, shutil
+                    js_match = re.search(r"<script>(.*?)</script>", html, re.S)
+                    self.assertIsNotNone(js_match)
+                    if shutil.which("node"):
+                        js_file = Path(tmp) / "dashboard_check.js"
+                        js_file.write_text(js_match.group(1), encoding="utf-8")
+                        chk = subprocess.run(["node", "--check", str(js_file)], capture_output=True, text=True)
+                        self.assertEqual(chk.returncode, 0, msg=f"Invalid dashboard JS: {chk.stderr}")
 
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5.0) as resp:
                     self.assertEqual(resp.status, 200)
