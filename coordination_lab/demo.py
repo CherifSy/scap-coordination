@@ -8,6 +8,7 @@ and how SCAP catches BOTH:
 
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 import sys
 import tempfile
@@ -178,7 +179,13 @@ def run_adversarial_zero_docstring_demo() -> bool:
         return passed
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="scap-demo",
+        description="Run the reproducible SCAP behavioral drift and adversarial demos",
+    )
+    parser.parse_args(argv)
+
     ok1 = run_billing_drift_demo()
     ok2 = run_adversarial_zero_docstring_demo()
     if ok1 and ok2:
