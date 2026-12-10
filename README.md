@@ -2,6 +2,30 @@
 
 **Drop-in MCP server & automatic hook guardrails that catch same-signature Silent Behavioral Drift and agent sycophancy mid-flight across Python, TypeScript, JSON Schema, and Terraform.**
 
+## Quickstart (Python 3.10+)
+
+Run both synthetic demos in one command with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uvx --from scap-coordination scap-demo
+```
+
+Or install the zero-dependency core package:
+
+```bash
+pip install scap-coordination
+scap-demo
+```
+
+Run the MCP server over stdio without installing globally:
+
+```bash
+uvx --from scap-coordination scap-mcp --db .scap/state.db --workspace .
+```
+
+The distribution is named `scap-coordination`, not `scap-mcp`; the explicit
+`--from` selects the correct package. These PyPI commands require a published release.
+
 > **Why this matters now:** A November 2026 study by Harvard and Anthropic (*"Aligning AI Teams"*) found that **teams of AI agents act less safely than a single agent alone** — even with frontier models — because each agent sticks to its own lane and assumes someone else is checking the whole system. Group chats and peer reviews didn't fix it. What worked: **one shared, strict rulebook** plus a **dedicated, independent safety referee**.
 >
 > **SCAP is the open-source engineering layer that enforces exactly that.**
@@ -36,7 +60,7 @@ Suppose 3 parallel coding agents work on a billing service (`pricing.py`, `check
 
 ---
 
-## 30-Second Quickstart
+## Development quickstart (from a source checkout)
 
 Zero external dependencies required for core runtime, CLI, MCP server, and hooks (Python 3.10+).
 
