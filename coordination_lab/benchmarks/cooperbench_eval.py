@@ -220,3 +220,10 @@ def grade_merged_arm(pair: CooperBenchPair, cache_dir: Path, arm: str) -> dict[s
         "feature_a_merged_tail": f_a_merged_out,
         "feature_b_merged_tail": f_b_merged_out,
     }
+
+
+# The original worktree/grading adapter remains available for historical runs.
+from coordination_lab.benchmarks.cooperbench_metrics import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
