@@ -70,3 +70,54 @@
 ## Limitations & Methodology Notes
 - **Sample size:** `N = 3` official `flash_10` pure-Python discriminator pairs (12 real independent LLM subagent runs). Expanding to the full 50-pair `flash` and 652-pair `all` Docker/Modal suites (including Go, Rust, and TypeScript repos) is future work.
 - **Python version:** Executed natively on Windows Python 3.14 with `-W ignore::DeprecationWarning` so `pallets/click` and `pallets/jinja` `pyproject.toml` `filterwarnings = ["error"]` rules do not abort on Python 3.14 stdlib deprecation warnings (while preserving `ResourceWarning` checks).
+
+
+---
+
+## Expanded evaluation protocol (implementation, not new benchmark results)
+
+The new CLI selects 30 official feature pairs by default from the pinned CooperBench
+`flash` manifest at `63b9d44d9f39a02fccf5bf0052db48a917a011fd`.
+Python-targeted repositories are selected and pairs are interleaved across upstream
+tasks. A pair is the experimental unit; distinct upstream task counts are reported
+separately. Do not present 30 pairs as 30 independent repositories or tasks.
+
+```bash
+python -m coordination_lab.benchmarks.cooperbench_eval --dry-run --max-tasks 25
+python -m coordination_lab.benchmarks.cooperbench_eval --max-tasks 30 --runner "python external_runner.py" --output-jsonl docs/cooperbench_30_results.jsonl
+```
+
+The second command requires an independently implemented real agent runner (not
+bundled). The original worktree grader remains unchanged. The runner must isolate
+agent workspaces, pin model/version/configuration, hide official tests from agents,
+run unmodified official tests in disposable grading environments, and return one
+JSON object for each stdin request. The request identifies task_id, dataset_repo,
+upstream_task_id, features, dataset_revision, and mode. In single mode one agent
+implements both features; clean_merge means clean integration, not a two-branch merge.
+In naive_parallel two independent agents implement one feature each; in scap two
+agents use SCAP coordination with probes enabled. Control arms must not run SCAP probes.
+
+Required response fields: task_id, mode, clean_merge, official_tests_passed (both
+features in the integrated result), modified_functions (unique path/qualified-name
+IDs from pre/post source comparison, including added/deleted functions),
+probed_functions (unique IDs with successfully executed probes), drift_alert_ids
+(unique observed alerts), blocks (unique block_id and official_tests_passed oracle
+verdict true/false/null for each exact blocked candidate), probe_latencies_ms (actual
+elapsed times per probe observation), token_usage (input_tokens and output_tokens,
+including all agent/referee/retry calls). Preserve raw runner evidence separately.
+An unavailable official grader is an execution error, not a test failure.
+
+Purity coverage is pooled modified-and-probed functions divided by pooled modified
+functions; unprobed modified functions remain in the denominator. It measures
+observed probe coverage, not independently proven purity. False-positive block rate
+is passing blocked candidates divided by all adjudicated blocked candidates, not a
+classifier false-positive rate across all passing patches; it is N/A when any block
+is unadjudicated or no blocks occurred. Probe latency is median per case/mode and
+null when no probes ran. Pass-rate lift compares matched SCAP vs naive arms in
+percentage points. Token overhead compares total measured tokens for the same pairs.
+Dry-run cost uses explicit hypothetical per-agent token budgets and prices, not
+observed usage. Output is created exclusively and flushed per completed row; an
+interrupted run is partial and is not summarized as a complete experiment.
+
+No new agent runs, official scores, or commercial reliability claims are established
+by this implementation alone.
