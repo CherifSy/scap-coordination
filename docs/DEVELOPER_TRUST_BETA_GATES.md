@@ -63,3 +63,6 @@ Track 2: caller graph, stateful replay, managed PR gate, representative benchmar
 
 ## Status ledger
 CI-000 BLOCKED. DX-01 through DX-07 NOT_RUN. Internal pilots PROPOSED. Pricing UNVALIDATED. No release or production deployment authorized.
+
+## Daily developer adoption
+See [DAILY_DEVELOPER_WORKFLOW.md](DAILY_DEVELOPER_WORKFLOW.md) for the three-mode workflow, daily acceptance gates, opt-in integrations and dogfooding/retention protocol. These requirements supplement DX-01–07 without expanding the mandatory beta scope to unvalidated languages or enterprise features.
